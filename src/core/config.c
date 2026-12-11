@@ -150,6 +150,7 @@ void viewbbc_config_defaults(ViewBBCConfig *c) {
     c->buffer_size=VIEWBBC_DEFAULT_WORKSPACE_LIMIT;
     c->line_numbers=0;
     c->rowcols=0;
+    c->smoothing = 1;
     snprintf(c->print_target,sizeof(c->print_target),"printer:default");
     snprintf(c->font,sizeof(c->font),"mode7");
     c->font_size=20;
@@ -218,7 +219,13 @@ int viewbbc_config_write_defaults(const ViewBBCConfig *c,const char *path) {
     fprintf(f,"# Optional cursor row/column overlay on the ruler.\nrowcols = %s\n\n", c->rowcols ? "on" : "off");
     fprintf(f,"# PRINT destination. Use printer:default, printer:<name>, or file. File asks for type/name when PRINT is used.\n");
     fprintf(f,"print.target = %s\n\n",c->print_target);
-    fprintf(f,"# Display font. mode7 is currently the only built-in font.\nfont = %s\nfont.size = %d\n",c->font,c->font_size);
+    fprintf(f,"# Font for MODE 7 and graphical display size.\nfont = %s\nfont.size = %d\n",c->font,c->font_size);
+    fprintf(f,"# Smooth graphical text when scaled.\nsmoothing = %s\n", c->smoothing ? "on" : "off");
+    fprintf(f,"# Text grid overrides. Use mode to follow the active BBC screen mode.\n");
+    if (c->columns_override) fprintf(f, "columns = %d\n", c->columns_override);
+    else fprintf(f, "columns = mode\n");
+    if (c->rows_override) fprintf(f, "rows = %d\n", c->rows_override);
+    else fprintf(f, "rows = mode\n");
     return fclose(f)==0;
 }
 
@@ -259,6 +266,22 @@ static int parse_setting(ViewBBCConfig *c,const char *name,const char *value,int
     if(eqi(name,"linenums")){if(eqi(value,"on")||eqi(value,"yes")||strcmp(value,"1")==0)c->line_numbers=1;else if(eqi(value,"off")||eqi(value,"no")||strcmp(value,"0")==0)c->line_numbers=0;else fprintf(stderr,"viewbeeb.conf:%d: linenums must be on or off\n",line);return 1;}
     if(eqi(name,"rowcols")){if(eqi(value,"on")||eqi(value,"yes")||strcmp(value,"1")==0)c->rowcols=1;else if(eqi(value,"off")||eqi(value,"no")||strcmp(value,"0")==0)c->rowcols=0;else fprintf(stderr,"viewbeeb.conf:%d: rowcols must be on or off\n",line);return 1;}
     if(eqi(name,"print.target")){if(strlen(value)>VIEWBBC_CONFIG_VALUE_MAX){fprintf(stderr,"viewbeeb.conf:%d: print target too long\n",line);return 1;}snprintf(c->print_target,sizeof(c->print_target),"%s",value);return 1;}
+    if (eqi(name, "columns") || eqi(name, "rows")) {
+        const int columns = eqi(name, "columns");
+        const int minimum = columns ? VIEWBBC_MIN_COLUMN_OVERRIDE : VIEWBBC_MIN_ROW_OVERRIDE;
+        const int maximum = columns ? VIEWBBC_MAX_COLUMN_OVERRIDE : VIEWBBC_MAX_ROW_OVERRIDE;
+        int *override = columns ? &c->columns_override : &c->rows_override;
+        if (!viewbbc_screen_parse_override(value, minimum, maximum, override))
+            fprintf(stderr, "viewbeeb.conf:%d: %s must be %d..%d or mode\n",
+                    line, name, minimum, maximum);
+        return 1;
+    }
+    if (eqi(name, "smoothing")) {
+        if (eqi(value, "on")) c->smoothing = 1;
+        else if (eqi(value, "off")) c->smoothing = 0;
+        else fprintf(stderr, "viewbeeb.conf:%d: smoothing must be on or off\n", line);
+        return 1;
+    }
     if(eqi(name,"font")){if(strlen(value)>VIEWBBC_CONFIG_FONT_MAX){fprintf(stderr,"viewbeeb.conf:%d: font name too long\n",line);return 1;}snprintf(c->font,sizeof(c->font),"%s",value);return 1;}
     if(eqi(name,"font.size")){char *e;long v=strtol(value,&e,10);if(*e||v<8||v>80){fprintf(stderr,"viewbeeb.conf:%d: font.size must be 8..80\n",line);return 1;}c->font_size=(int)v;return 1;}
     fprintf(stderr,"viewbeeb.conf:%d: unknown setting '%s' ignored\n",line,name); return 1;
@@ -324,7 +347,7 @@ const char *viewbbc_config_key_setting_description(ViewBBCKey key) {
         case VIEWBBC_KEY_CTRL_F2: return "Format mode"; case VIEWBBC_KEY_CTRL_F3: return "Justify mode";
         case VIEWBBC_KEY_CTRL_F4: return "Insert mode toggle"; case VIEWBBC_KEY_CTRL_F5: return "Default ruler";
         case VIEWBBC_KEY_CTRL_F6: return "Split line"; case VIEWBBC_KEY_CTRL_F7: return "Concatenate lines";
-        case VIEWBBC_KEY_CTRL_F8: return "Mark as ruler"; case VIEWBBC_KEY_CTRL_F9: return "Ctrl-f9";
+        case VIEWBBC_KEY_CTRL_F8: return "Use line as ruler"; case VIEWBBC_KEY_CTRL_F9: return "Ctrl-f9";
         case VIEWBBC_KEY_SHIFT_F0: return "Move block"; case VIEWBBC_KEY_SHIFT_F1: return "Swap case";
         case VIEWBBC_KEY_SHIFT_F2: return "Shift-f2"; case VIEWBBC_KEY_SHIFT_F3: return "Delete up to character";
         case VIEWBBC_KEY_SHIFT_F4: return "Shift-f4"; case VIEWBBC_KEY_SHIFT_F5: return "Shift-f5";
@@ -448,6 +471,17 @@ int viewbbc_config_save(const ViewBBCConfig *c) {
 #endif
     if(rename(tmp,c->path)!=0){remove(tmp);return 0;}
     return 1;
+}
+
+int viewbbc_config_save_grid(ViewBBCConfig *config, int columns_override, int rows_override) {
+    const int previous_columns = config->columns_override;
+    const int previous_rows = config->rows_override;
+    config->columns_override = columns_override;
+    config->rows_override = rows_override;
+    if (viewbbc_config_save(config)) return 1;
+    config->columns_override = previous_columns;
+    config->rows_override = previous_rows;
+    return 0;
 }
 
 int viewbbc_config_reset(ViewBBCConfig *c) {

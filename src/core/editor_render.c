@@ -53,11 +53,12 @@ static void draw_mode_and_ruler(ViewBBCEditor *editor) {
     if (editor->justify_mode) viewbbc_screen_put(&editor->screen, x++, 0, 'J', VIEWBBC_ATTR_NONE);
     if (editor->insert_mode) viewbbc_screen_put(&editor->screen, x++, 0, 'I', VIEWBBC_ATTR_NONE);
 
+    const ViewBBCRuler ruler = viewbbc_editor_ruler(editor);
     size_t width = visible_text_cols(editor);
     for (size_t i = 0; i < width; ++i) {
         size_t column = editor->viewport_left + i;
-        if (column >= VIEWBBC_RULER_WIDTH) break;
-        uint32_t ch = viewbbc_ruler_char_at(column);
+        if (column >= ruler.length) break;
+        uint32_t ch = viewbbc_ruler_display_char(&ruler, column);
         viewbbc_screen_put(&editor->screen, viewbbc_editor_text_x(editor) + (int)i, 0, ch, VIEWBBC_ATTR_NONE);
     }
 
@@ -151,9 +152,31 @@ static void render_command_mode(ViewBBCEditor *editor) {
             put_string(&editor->screen, 0, (int)y, line);
         } else if (virtual_line == 4) {
             if (editor->current_file) {
-                (void)snprintf(line, sizeof(line), "Editing: %s%s",
-                               editor->current_file,
-                               editor->current_source_read_only ? " [read only source]" : "");
+                if (editor->image_mounted) {
+                    const char *readonly = editor->current_source_read_only ? " [read only source]" : "";
+                    char suffix[48];
+                    (void)snprintf(suffix, sizeof(suffix), "  Side: %d%s",
+                                   editor->filesystem.dfs_drive, readonly);
+                    const char *prefix = "Editing: ";
+                    size_t prefix_len = strlen(prefix);
+                    size_t suffix_len = strlen(suffix);
+                    size_t width = editor->screen.cols > 0 ? (size_t)editor->screen.cols : 0u;
+                    size_t path_room = width > prefix_len + suffix_len ? width - prefix_len - suffix_len : 0u;
+                    size_t path_len = strlen(editor->current_file);
+                    if (path_room >= path_len) {
+                        (void)snprintf(line, sizeof(line), "%s%s%s", prefix, editor->current_file, suffix);
+                    } else if (path_room > 3u) {
+                        size_t tail = path_room - 3u;
+                        const char *path_tail = editor->current_file + path_len - tail;
+                        (void)snprintf(line, sizeof(line), "%s...%s%s", prefix, path_tail, suffix);
+                    } else {
+                        (void)snprintf(line, sizeof(line), "%s%s", prefix, suffix);
+                    }
+                } else {
+                    (void)snprintf(line, sizeof(line), "Editing: %s%s",
+                                   editor->current_file,
+                                   editor->current_source_read_only ? " [read only source]" : "");
+                }
                 put_string(&editor->screen, 0, (int)y, line);
             } else {
                 put_string(&editor->screen, 0, (int)y, "Editing: No File");
@@ -163,9 +186,13 @@ static void render_command_mode(ViewBBCEditor *editor) {
         } else if (virtual_line == 7) {
             /* Deliberate blank before command history/prompt. */
         } else if (virtual_line < HEADER_LINES + editor->console.count) {
-            const char *history = viewbbc_console_line(&editor->console,
-                                                       virtual_line - HEADER_LINES);
-            if (history) put_string(&editor->screen, 0, (int)y, history);
+            const size_t index = virtual_line - HEADER_LINES;
+            const char *history = viewbbc_console_line(&editor->console, index);
+            const size_t highlight = viewbbc_console_highlight_prefix(&editor->console, index);
+            for (int x = 0; history && x < editor->screen.cols && history[x]; ++x) {
+                const uint8_t attr = (size_t)x < highlight ? VIEWBBC_ATTR_REVERSE : VIEWBBC_ATTR_NONE;
+                viewbbc_screen_put(&editor->screen, x, (int)y, (uint8_t)history[x], attr);
+            }
         } else if (!editor->output_paging) {
             if (confirmation) {
                 (void)snprintf(line, sizeof(line), "%s ",

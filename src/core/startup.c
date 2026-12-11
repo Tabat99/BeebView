@@ -119,6 +119,7 @@ int viewbbc_startup_apply(ViewBBCEditor *editor, const ViewBBCStartupOptions *op
             (void)snprintf(editor->status_message, sizeof(editor->status_message), "Startup filename is too long"); return 0;
         }
         if (!editor->current_file) return 0;
+
         editor->mode = VIEWBBC_MODE_TEXT;
         viewbbc_editor_render(editor);
     }

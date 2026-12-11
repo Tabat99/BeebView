@@ -180,7 +180,7 @@ static int command_complete_name(ViewBBCEditor *editor) {
     return 1;
 }
 
-static int command_complete_config_argument(ViewBBCEditor *editor) {
+static int command_complete_choice(ViewBBCEditor *editor) {
     if (!editor || editor->command_cursor > editor->command_length) return 0;
 
     size_t p = 0u;
@@ -188,8 +188,14 @@ static int command_complete_config_argument(ViewBBCEditor *editor) {
     size_t command_start = p;
     while (p < editor->command_length && !isspace((unsigned char)editor->command_buffer[p])) ++p;
     size_t command_end = p;
-    if (!command_ascii_ieq_n(editor->command_buffer + command_start,
-                             command_end - command_start, "CONFIG")) return 0;
+    const char *const config_args[] = { "LOC", "RESET" };
+    const char *const smoothing_args[] = { "ON", "OFF" };
+    const char *const *args;
+    const char *name = editor->command_buffer + command_start;
+    const size_t name_length = command_end - command_start;
+    if (command_ascii_ieq_n(name, name_length, "CONFIG")) args = config_args;
+    else if (command_ascii_ieq_n(name, name_length, "SMOOTHING")) args = smoothing_args;
+    else return 0;
     if (command_end == editor->command_length) return 0;
 
     while (p < editor->command_length && isspace((unsigned char)editor->command_buffer[p])) ++p;
@@ -197,17 +203,16 @@ static int command_complete_config_argument(ViewBBCEditor *editor) {
     while (p < editor->command_length && !isspace((unsigned char)editor->command_buffer[p])) ++p;
     size_t arg_end = p;
     if (editor->command_cursor < arg_start || editor->command_cursor > arg_end) return 0;
-    if (p < editor->command_length) return 0; /* CONFIG has only one argument. */
+    if (p < editor->command_length) return 0;
 
     size_t prefix_length = editor->command_cursor - arg_start;
     if (prefix_length == 0u) return 0;
-    static const char *const args[] = { "LOC", "RESET" };
     char common[16] = "";
     size_t matches = 0u;
     ViewBBCCommandOutput output;
     viewbbc_output_clear(&output);
 
-    for (size_t i = 0u; i < sizeof(args) / sizeof(args[0]); ++i) {
+    for (size_t i = 0u; i < sizeof(config_args) / sizeof(config_args[0]); ++i) {
         size_t j = 0u;
         while (j < prefix_length && args[i][j] &&
                toupper((unsigned char)args[i][j]) ==
@@ -337,11 +342,15 @@ static int command_complete_dfs(const ViewBBCEditor *editor, const char *prefix,
     completion[0] = '\0';
     size_t prefix_length = strlen(prefix);
 
-    for (int side = 0; side < editor->mounted_image.side_count; ++side) {
+    int first_side = editor->filesystem.dfs_drive;
+    int last_side = first_side + 1;
+    if (first_side < 0 || first_side >= editor->mounted_image.side_count) return 1;
+    for (int side = first_side; side < last_side; ++side) {
         const ViewBBCDFSSide *disc_side = &editor->mounted_image.sides[side];
         for (size_t i = 0; i < disc_side->file_count; ++i) {
             const ViewBBCDFSFile *file = &disc_side->files[i];
-            if (toupper((unsigned char)file->name[0]) !=
+            if (editor->filesystem.dfs_directory != '*' &&
+                toupper((unsigned char)file->name[0]) !=
                 toupper((unsigned char)editor->filesystem.dfs_directory)) continue;
             const char *name = file->name + 2;
             size_t j = 0;
@@ -371,7 +380,7 @@ static void command_show_completions(ViewBBCEditor *editor, const ViewBBCCommand
 static void command_complete(ViewBBCEditor *editor) {
     if (!editor) return;
     if (command_complete_name(editor)) return;
-    if (command_complete_config_argument(editor)) return;
+    if (command_complete_choice(editor)) return;
     CommandCompletionTarget target;
     if (!command_completion_target(editor, &target)) {
         editor->command_completion_pending = 0;

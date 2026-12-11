@@ -8,6 +8,7 @@
 #include "viewbbc/output.h"
 #include "viewbbc/version.h"
 #include "viewbbc/view_commands.h"
+#include "editor_command_line.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -119,6 +120,7 @@ static void command_mount_status(ViewBBCEditor *editor) {
                               editor->mounted_image_path ? editor->mounted_image_path : "");
     (void)viewbbc_output_addf(&editor->command_output, "Type: %s",
                               viewbbc_dfs_type_name(editor->mounted_image.type));
+    (void)viewbbc_output_addf(&editor->command_output, "Side: %d", editor->filesystem.dfs_drive);
     (void)viewbbc_output_addf(&editor->command_output, "Directory: %c", editor->filesystem.dfs_directory);
 }
 
@@ -197,8 +199,18 @@ static void command_mount(ViewBBCEditor *editor, const ViewBBCParsedCommand *com
     editor->mounted_image = image;
     editor->mounted_image_path = path_copy;
     editor->image_mounted = 1;
-    editor->filesystem.dfs_directory = '$';
+    editor->filesystem.dfs_directory = '*';
+    editor->filesystem.dfs_drive = 0;
     set_status(editor, "DFS image mounted read only");
+}
+
+static void unmount_image(ViewBBCEditor *editor) {
+    viewbbc_dfs_close(&editor->mounted_image);
+    free(editor->mounted_image_path);
+    editor->mounted_image_path = NULL;
+    editor->image_mounted = 0;
+    editor->filesystem.dfs_directory = '$';
+    editor->filesystem.dfs_drive = 0;
 }
 
 static void command_unmount(ViewBBCEditor *editor, const ViewBBCParsedCommand *command) {
@@ -210,11 +222,7 @@ static void command_unmount(ViewBBCEditor *editor, const ViewBBCParsedCommand *c
         set_status(editor, "No disc mounted");
         return;
     }
-    viewbbc_dfs_close(&editor->mounted_image);
-    free(editor->mounted_image_path);
-    editor->mounted_image_path = NULL;
-    editor->image_mounted = 0;
-    editor->filesystem.dfs_directory = '$';
+    unmount_image(editor);
     set_status(editor, "Disc unmounted - native filesystem active");
 }
 
@@ -232,6 +240,11 @@ static int dfs_qualify_name(const ViewBBCEditor *editor,
         drive_prefix[2] = '.';
         drive_prefix[3] = '\0';
         name += 3;
+    } else {
+        drive_prefix[0] = ':';
+        drive_prefix[1] = editor->filesystem.dfs_drive == 1 ? '2' : '0';
+        drive_prefix[2] = '.';
+        drive_prefix[3] = '\0';
     }
 
     if (strchr(name, '.')) {
@@ -239,18 +252,33 @@ static int dfs_qualify_name(const ViewBBCEditor *editor,
         return n >= 0 && (size_t)n < out_size;
     }
 
+    if (editor->filesystem.dfs_directory == '*') return 0;
     int n = snprintf(out, out_size, "%s%c.%s", drive_prefix, editor->filesystem.dfs_directory, name);
     return n >= 0 && (size_t)n < out_size;
 }
 
-static void command_load_from_dfs(ViewBBCEditor *editor, const char *name) {
+static const ViewBBCDFSFile *dfs_find_active_file(const ViewBBCEditor *editor, const char *name) {
+    if (!editor || !name || !*name) return NULL;
     char qualified[64];
-    if (!dfs_qualify_name(editor, name, qualified, sizeof(qualified))) {
-        set_status(editor, "DFS filename is too long");
-        return;
+    if (dfs_qualify_name(editor, name, qualified, sizeof(qualified)))
+        return viewbbc_dfs_find_file(&editor->mounted_image, qualified);
+    if (editor->filesystem.dfs_directory != '*' || strchr(name, '.')) return NULL;
+    int side = editor->filesystem.dfs_drive;
+    if (side < 0 || side >= editor->mounted_image.side_count) return NULL;
+    const ViewBBCDFSFile *match = NULL;
+    const ViewBBCDFSSide *disc_side = &editor->mounted_image.sides[side];
+    for (size_t i = 0; i < disc_side->file_count; ++i) {
+        const ViewBBCDFSFile *file = &disc_side->files[i];
+        if (ascii_ieq(file->name + 2, name)) {
+            if (match) return NULL; /* ambiguous across DFS directories */
+            match = file;
+        }
     }
+    return match;
+}
 
-    const ViewBBCDFSFile *file = viewbbc_dfs_find_file(&editor->mounted_image, qualified);
+static void command_load_from_dfs(ViewBBCEditor *editor, const char *name) {
+    const ViewBBCDFSFile *file = dfs_find_active_file(editor, name);
     if (!file) {
         set_status(editor, "File not found on mounted disc");
         return;
@@ -308,6 +336,23 @@ static void command_load_now(ViewBBCEditor *editor, const ViewBBCParsedCommand *
     }
     if (!set_current_file(editor, path, 0)) set_status(editor, "Loaded, but cannot record filename");
     else set_status(editor, "Loaded");
+
+    /* Treat a native LOAD of an SSD/DSD as opening that disc image, regardless
+       of whether LOAD came from startup, file association, or the command line.
+       Keeping this here gives every open path the same DFS/SIDE state. */
+    ViewBBCDFSType disc_type = viewbbc_dfs_type_from_path(path);
+    if (disc_type != VIEWBBC_DFS_TYPE_UNKNOWN) {
+        ViewBBCParsedCommand mount_command = {0};
+        mount_command.type = VIEWBBC_COMMAND_MOUNT;
+        mount_command.has_argument = 1;
+        if (snprintf(mount_command.argument, sizeof(mount_command.argument), "%s", path) >=
+            (int)sizeof(mount_command.argument)) {
+            set_status(editor, "Disc image path is too long to mount");
+        } else {
+            command_mount(editor, &mount_command);
+        }
+    }
+
     free(path);
     reset_edit_position(editor);
     editor->file_modified = 0;
@@ -366,6 +411,65 @@ static int begin_confirmation(ViewBBCEditor *editor, ViewBBCConfirmAction action
     return 1;
 }
 
+static void load_dropped_file(ViewBBCEditor *editor, const char *filename) {
+    char *path = NULL;
+    struct stat info;
+    if (!viewbbc_fs_resolve_native(&editor->filesystem, filename, &path) ||
+        stat(path, &info) != 0 || !S_ISREG(info.st_mode) ||
+        viewbbc_dfs_type_from_path(path) != VIEWBBC_DFS_TYPE_UNKNOWN ||
+        !viewbbc_file_load_text_document(path, &editor->document)) {
+        free(path);
+        editor->mode = VIEWBBC_MODE_COMMAND;
+        set_status(editor, "Cannot open dropped file as text");
+        return;
+    }
+
+    if (editor->image_mounted) unmount_image(editor);
+    free(editor->current_file);
+    editor->current_file = path;
+    editor->current_source_read_only = 0;
+    editor->file_modified = 0;
+    reset_edit_position(editor);
+    viewbbc_markers_clear(&editor->markers);
+    editor->marker_input = VIEWBBC_MARKER_INPUT_NONE;
+    editor->delete_to_char_pending = 0;
+    editor->edit_command_active = 0;
+    editor->replace_active = 0;
+    editor->search_length = 0;
+    editor->search_range_active = 0;
+    editor->mouse_dragging = 0;
+    editor->mouse_selection_active = 0;
+    editor->command_view_dragging = 0;
+    editor->command_view_selection_active = 0;
+    editor->command_mouse_dragging = 0;
+    viewbbc_editor_command_clear_selection(editor);
+    editor->mode = VIEWBBC_MODE_TEXT;
+    set_status(editor, "Loaded via drag & drop");
+}
+
+void viewbbc_editor_request_drop_file(ViewBBCEditor *editor, const char *path) {
+    if (!editor || !path || !*path || editor->confirm_action != VIEWBBC_CONFIRM_NONE) return;
+    editor->output_paging = 0;
+    editor->output_paging_continuous = 0;
+    editor->output_page_next = 0;
+    editor->help_visible = 0;
+    viewbbc_output_clear(&editor->command_output);
+    editor->drop_previous_mode = editor->mode;
+
+    if (strlen(path) >= sizeof(editor->confirm_argument)) {
+        editor->mode = VIEWBBC_MODE_COMMAND;
+        set_status(editor, "Dropped path too long");
+    } else if (editor->file_modified) {
+        (void)begin_confirmation(editor, VIEWBBC_CONFIRM_DROP_FILE, path, "Discard edits? Y/N");
+    } else {
+        load_dropped_file(editor, path);
+    }
+
+    if (editor->confirm_action == VIEWBBC_CONFIRM_NONE && editor->status_message[0])
+        (void)viewbbc_console_add(&editor->console, editor->status_message);
+    viewbbc_editor_render(editor);
+}
+
 static void command_load(ViewBBCEditor *editor, const ViewBBCParsedCommand *command) {
     if (editor->file_modified) {
         if (!command->has_argument) {
@@ -414,6 +518,7 @@ void viewbbc_editor_handle_confirmation(ViewBBCEditor *editor, int yes) {
             set_status(editor, "");
             return;
         }
+        if (action == VIEWBBC_CONFIRM_DROP_FILE) editor->mode = editor->drop_previous_mode;
         set_status(editor, "Cancelled");
         (void)viewbbc_console_add(&editor->console, "Cancelled");
         return;
@@ -437,6 +542,8 @@ void viewbbc_editor_handle_confirmation(ViewBBCEditor *editor, int yes) {
         viewbbc_output_clear(&editor->command_output);
         set_status(editor, "");
         command_load_now(editor, &command);
+    } else if (action == VIEWBBC_CONFIRM_DROP_FILE) {
+        load_dropped_file(editor, argument);
     } else if (action == VIEWBBC_CONFIRM_NEW) {
         command.type = VIEWBBC_COMMAND_NEW;
         command_new_now(editor, &command);
@@ -486,11 +593,28 @@ static int dfs_option_flags(ViewBBCCommandType type, const char *options,
     return 1;
 }
 
+static int compare_dfs_file_names(const void *left, const void *right) {
+    const ViewBBCDFSFile *a = *(const ViewBBCDFSFile *const *)left;
+    const ViewBBCDFSFile *b = *(const ViewBBCDFSFile *const *)right;
+    for (size_t i = 0; a->name[i] || b->name[i]; ++i) {
+        int ac = toupper((unsigned char)a->name[i]);
+        int bc = toupper((unsigned char)b->name[i]);
+        if (ac != bc) return ac < bc ? -1 : 1;
+        if (!a->name[i] || !b->name[i]) break;
+    }
+    return 0;
+}
+
 static void output_dfs_wide(ViewBBCCommandOutput *output,
                             const ViewBBCDFSFile *const *files,
                             size_t count) {
-    const size_t columns = 5u;
-    const size_t column_width = 15u;
+    /* A DFS display name is one directory character, '.', and at most seven
+       filename characters.  Ten columns per entry leaves one separating
+       space while fitting eight entries on an 80-column VIEW screen. */
+    const size_t column_width = 10u;
+    size_t columns = 80u / column_width;
+    if (columns == 0) columns = 1;
+    if (columns > 16u) columns = 16u;
     char line[VIEWBBC_OUTPUT_LINE_MAX + 1];
 
     for (size_t first = 0; first < count; first += columns) {
@@ -499,7 +623,7 @@ static void output_dfs_wide(ViewBBCCommandOutput *output,
         line[used] = '\0';
 
         for (size_t col = 0; col < columns && first + col < count; ++col) {
-            const char *display = files[first + col]->name + 2;
+            const char *display = files[first + col]->name;
             size_t n = strlen(display);
             if (n > sizeof(line) - used - 1u) {
                 output->truncated = 1;
@@ -524,23 +648,131 @@ static void output_dfs_wide(ViewBBCCommandOutput *output,
     }
 }
 
+static int dfs_ls_arguments(const char *arguments, int *long_form, int *filter_directory) {
+    *long_form = 0;
+    *filter_directory = -1;
+    if (!arguments || !*arguments) return 1;
+
+    size_t n = strlen(arguments);
+    if (n > VIEWBBC_COMMAND_ARGUMENT_MAX) return 0;
+    char buffer[VIEWBBC_COMMAND_ARGUMENT_MAX + 1];
+    memcpy(buffer, arguments, n + 1u);
+    char *p = buffer;
+    while (*p) {
+        while (*p && isspace((unsigned char)*p)) ++p;
+        if (!*p) break;
+        char *token = p;
+        while (*p && !isspace((unsigned char)*p)) ++p;
+        if (*p) *p++ = '\0';
+
+        if (token[0] == '-') {
+            for (size_t i = 1; token[i]; ++i) {
+                if (token[i] == 'l') *long_form = 1;
+                else if (token[i] == 'a') { }
+                else return 0;
+            }
+        } else if (token[0] == '*' && token[1] == '.' && token[2] && !token[3]) {
+            if (*filter_directory >= 0) return 0;
+            *filter_directory = toupper((unsigned char)token[2]);
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int dfs_wildcard_match(const char *pattern, const char *name) {
+    while (*pattern) {
+        if (*pattern == '*') {
+            while (*pattern == '*') ++pattern;
+            if (!*pattern) return 1;
+            while (*name) {
+                if (dfs_wildcard_match(pattern, name)) return 1;
+                ++name;
+            }
+            return 0;
+        }
+        if (!*name) return 0;
+        if (*pattern != '?' &&
+            toupper((unsigned char)*pattern) != toupper((unsigned char)*name)) return 0;
+        ++pattern;
+        ++name;
+    }
+    return *name == '\0';
+}
+
+static int dfs_dir_arguments(const char *arguments, int *bare, int *wide,
+                             char *filespec, size_t filespec_size) {
+    *bare = 0;
+    *wide = 0;
+    if (filespec_size) filespec[0] = '\0';
+    if (!arguments || !*arguments) return 1;
+
+    size_t n = strlen(arguments);
+    if (n > VIEWBBC_COMMAND_ARGUMENT_MAX) return 0;
+    char buffer[VIEWBBC_COMMAND_ARGUMENT_MAX + 1];
+    memcpy(buffer, arguments, n + 1u);
+    char *p = buffer;
+    while (*p) {
+        while (*p && isspace((unsigned char)*p)) ++p;
+        if (!*p) break;
+        char *token = p;
+        while (*p && !isspace((unsigned char)*p)) ++p;
+        if (*p) *p++ = '\0';
+
+        if (token[0] == '/' || token[0] == '-') {
+            for (size_t i = 1; token[i]; ++i) {
+                int ch = toupper((unsigned char)token[i]);
+                if (ch == 'W') *wide = 1;
+                else if (ch == 'B') *bare = 1;
+                else if (ch == 'A') { }
+                else return 0;
+            }
+        } else {
+            if (!filespec_size || filespec[0] || strlen(token) >= filespec_size) return 0;
+            memcpy(filespec, token, strlen(token) + 1u);
+        }
+    }
+    return 1;
+}
+
 static void list_dfs(ViewBBCEditor *editor, ViewBBCCommandType type, const char *options) {
-    int long_form, bare, wide;
-    if (!dfs_option_flags(type, options, &long_form, &bare, &wide)) {
-        set_status(editor, type == VIEWBBC_COMMAND_DIR ? "Unsupported DIR option" :
-                           type == VIEWBBC_COMMAND_LS ? "Unsupported LS option" : "LIST takes no parameters");
+    int long_form = 0, bare = 0, wide = 0;
+    int filter_directory = -1;
+    char dir_filespec[VIEWBBC_COMMAND_ARGUMENT_MAX + 1] = {0};
+    if (type == VIEWBBC_COMMAND_LS) {
+        if (!dfs_ls_arguments(options, &long_form, &filter_directory)) {
+            set_status(editor, "Unsupported LS option");
+            return;
+        }
+        wide = !long_form;
+    } else if (type == VIEWBBC_COMMAND_DIR) {
+        if (!dfs_dir_arguments(options, &bare, &wide, dir_filespec, sizeof(dir_filespec))) {
+            set_status(editor, "Unsupported DIR option");
+            return;
+        }
+    } else if (!dfs_option_flags(type, options, &long_form, &bare, &wide)) {
+        set_status(editor, "LIST takes no parameters");
         return;
     }
 
     viewbbc_output_clear(&editor->command_output);
     if (!bare) {
-        (void)viewbbc_output_addf(&editor->command_output, "%s  %s  directory %c",
-                                  editor->mounted_image_path ? editor->mounted_image_path : "DFS image",
-                                  viewbbc_dfs_type_name(editor->mounted_image.type),
-                                  editor->filesystem.dfs_directory);
+        if (type == VIEWBBC_COMMAND_LS) {
+            (void)viewbbc_output_addf(&editor->command_output, "%s  %s  side %d",
+                                      editor->mounted_image_path ? editor->mounted_image_path : "DFS image",
+                                      viewbbc_dfs_type_name(editor->mounted_image.type),
+                                      editor->filesystem.dfs_drive);
+        } else {
+            (void)viewbbc_output_addf(&editor->command_output, "%s  %s  side %d",
+                                      editor->mounted_image_path ? editor->mounted_image_path : "DFS image",
+                                      viewbbc_dfs_type_name(editor->mounted_image.type),
+                                      editor->filesystem.dfs_drive);
+        }
     }
 
-    for (int side = 0; side < editor->mounted_image.side_count; ++side) {
+    int side = editor->filesystem.dfs_drive;
+    if (side >= 0 && side < editor->mounted_image.side_count) {
         const ViewBBCDFSSide *disc_side = &editor->mounted_image.sides[side];
         if (!bare && editor->mounted_image.side_count > 1) {
             (void)viewbbc_output_addf(&editor->command_output, ":%d  %s", side == 0 ? 0 : 2, disc_side->title);
@@ -550,8 +782,25 @@ static void list_dfs(ViewBBCEditor *editor, ViewBBCCommandType type, const char 
         size_t matching_count = 0;
         for (size_t i = 0; i < disc_side->file_count; ++i) {
             const ViewBBCDFSFile *file = &disc_side->files[i];
-            if (toupper((unsigned char)file->name[0]) !=
-                toupper((unsigned char)editor->filesystem.dfs_directory)) continue;
+            if (type == VIEWBBC_COMMAND_LS) {
+                if (filter_directory >= 0 &&
+                    toupper((unsigned char)file->name[0]) != filter_directory) continue;
+            } else if (type == VIEWBBC_COMMAND_DIR && dir_filespec[0]) {
+                /* For DFS, accept the same convenient *.X directory shorthand
+                   as LS when X is a single directory character.  Normal DOS
+                   wildcards such as L.* and *.CLOCK retain their usual meaning. */
+                if (dir_filespec[0] == '*' && dir_filespec[1] == '.' &&
+                    dir_filespec[2] != '\0' && dir_filespec[3] == '\0') {
+                    if (toupper((unsigned char)file->name[0]) !=
+                        toupper((unsigned char)dir_filespec[2])) continue;
+                } else if (!dfs_wildcard_match(dir_filespec, file->name)) {
+                    continue;
+                }
+            } else if (editor->filesystem.dfs_directory != '*' &&
+                       toupper((unsigned char)file->name[0]) !=
+                       toupper((unsigned char)editor->filesystem.dfs_directory)) {
+                continue;
+            }
             if (matching_count < VIEWBBC_DFS_MAX_FILES_PER_SIDE) {
                 matching[matching_count++] = file;
             } else {
@@ -559,16 +808,17 @@ static void list_dfs(ViewBBCEditor *editor, ViewBBCCommandType type, const char 
             }
         }
 
-        if (wide && !bare && !long_form) {
-            output_dfs_wide(&editor->command_output, matching, matching_count);
-            continue;
+        if (type == VIEWBBC_COMMAND_LS && matching_count > 1) {
+            qsort(matching, matching_count, sizeof(matching[0]), compare_dfs_file_names);
         }
 
-        for (size_t i = 0; i < matching_count; ++i) {
+        if (wide && !bare && !long_form) {
+            output_dfs_wide(&editor->command_output, matching, matching_count);
+        } else for (size_t i = 0; i < matching_count; ++i) {
             const ViewBBCDFSFile *file = matching[i];
-            const char *display = file->name + 2;
+            const char *display = type == VIEWBBC_COMMAND_LS ? file->name : file->name + 2;
             if (long_form) {
-                (void)viewbbc_output_addf(&editor->command_output, " %c %-7s %10u  %06X %06X",
+                (void)viewbbc_output_addf(&editor->command_output, " %c %-9s %10u  %06X %06X",
                                           file->locked ? 'L' : ' ', display,
                                           (unsigned)file->length,
                                           (unsigned)file->load_address,
@@ -581,6 +831,30 @@ static void list_dfs(ViewBBCEditor *editor, ViewBBCCommandType type, const char 
         }
     }
     set_status(editor, "Catalogue");
+}
+
+static void command_side(ViewBBCEditor *editor, const ViewBBCParsedCommand *command) {
+    viewbbc_output_clear(&editor->command_output);
+    if (!editor->image_mounted) {
+        set_status(editor, "No disc mounted");
+        return;
+    }
+    if (!command->has_argument) {
+        (void)viewbbc_output_addf(&editor->command_output, "Side %d", editor->filesystem.dfs_drive);
+        set_status(editor, "");
+        return;
+    }
+    if (strcmp(command->argument, "0") != 0 && strcmp(command->argument, "1") != 0) {
+        set_status(editor, "Error: Invalid BBC disc side specified");
+        return;
+    }
+    int side = command->argument[0] - '0';
+    if (side == 1 && editor->mounted_image.side_count < 2) {
+        set_status(editor, "Error: BBC disc image is single sided (ssd) only. Side 1 not available.");
+        return;
+    }
+    editor->filesystem.dfs_drive = side;
+    set_status(editor, "");
 }
 
 static void command_list(ViewBBCEditor *editor, const ViewBBCParsedCommand *command) {
@@ -621,6 +895,7 @@ static void command_cd_dfs(ViewBBCEditor *editor, const ViewBBCParsedCommand *co
     if ((n == 1 && p[0] == '.') ) dir = editor->filesystem.dfs_directory;
     else if ((n == 2 && p[0] == '.' && p[1] == '.') ||
              (n == 1 && (p[0] == '/' || p[0] == '\\' || p[0] == '$'))) dir = '$';
+    else if (n == 1 && p[0] == '*') dir = '*';
     else if ((n == 1 || (n == 2 && p[1] == '.')) && isalnum((unsigned char)p[0])) dir = (char)toupper((unsigned char)p[0]);
     else {
         set_status(editor, "Invalid DFS directory");
@@ -655,6 +930,42 @@ static void command_cd(ViewBBCEditor *editor, const ViewBBCParsedCommand *comman
 }
 
 
+static void append_help_wrapped(ViewBBCCommandOutput *output, const char *text,
+                                size_t width, int indent, int highlight) {
+    const size_t available = width - (size_t)indent;
+    while (*text) {
+        size_t length = strlen(text);
+        if (length > available) {
+            length = available;
+            while (length > 0 && text[length] != ' ') --length;
+            if (length == 0) length = available;
+        }
+        const size_t index = output->line_count;
+        if (!viewbbc_output_addf(output, "%*s%.*s", indent, "", (int)length, text)) return;
+        if (highlight) output->highlight_prefix[index] = length;
+        text += length;
+        while (*text == ' ') ++text;
+    }
+}
+
+static void append_help_entry(ViewBBCEditor *editor, const char *syntax,
+                              const char *description, int syntax_column) {
+    ViewBBCCommandOutput *output = &editor->command_output;
+    const size_t width = (size_t)editor->screen.cols;
+    const size_t syntax_length = strlen(syntax);
+    if (width >= 64u && syntax_length <= (size_t)syntax_column &&
+        (size_t)syntax_column + 2u + strlen(description) <= width) {
+        const size_t index = output->line_count;
+        if (viewbbc_output_addf(output, "%-*s  %s", syntax_column, syntax, description))
+            output->highlight_prefix[index] = syntax_length;
+        return;
+    }
+
+    if (width == 0u) return;
+    append_help_wrapped(output, syntax, width, 0, 1);
+    append_help_wrapped(output, description, width, width > 2u ? 2 : 0, 0);
+}
+
 static void add_key_help(ViewBBCEditor *editor) {
     static const struct { const char *key; const char *description; } keys[] = {
         { "ESC",       "Toggle COMMAND / TEXT mode" },
@@ -687,7 +998,7 @@ static void add_key_help(ViewBBCEditor *editor) {
         { "Ctrl-F5",   "Restore default ruler" },
         { "Ctrl-F6",   "Split line" },
         { "Ctrl-F7",   "Concatenate lines" },
-        { "Ctrl-F8",   "Mark current line as ruler" },
+        { "Ctrl-F8",   "Use current line as ruler (* tabs, > left, < right)" },
         { "Shift-F8",  "Edit stored/embedded command" },
         { "Shift-F9",  "Delete stored/embedded command" },
         { "Shift-F0",  "Move block between markers 1 and 2" },
@@ -703,8 +1014,7 @@ static void add_key_help(ViewBBCEditor *editor) {
     };
     (void)viewbbc_output_add(&editor->command_output, "Keys:");
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
-        (void)viewbbc_output_addf(&editor->command_output, " %-12s %s",
-                                  keys[i].key, keys[i].description);
+        append_help_entry(editor, keys[i].key, keys[i].description, 14);
 }
 
 static void build_help_output(ViewBBCEditor *editor) {
@@ -737,8 +1047,7 @@ static void build_help_output(ViewBBCEditor *editor) {
             entries[i].group != VIEWBBC_HELP_EDITING) continue;
         if (editor->help_topic == VIEWBBC_HELP_TOPIC_CONF &&
             entries[i].group != VIEWBBC_HELP_CONFIGURATION) continue;
-        (void)viewbbc_output_addf(&editor->command_output, " %-22s %s",
-                                  entries[i].syntax, entries[i].description);
+        append_help_entry(editor, entries[i].syntax, entries[i].description, 26);
     }
 }
 
@@ -759,13 +1068,27 @@ static void append_output_page(ViewBBCEditor *editor, int continuous) {
     if (will_pause && capacity > 1u) capacity--;
     if (capacity > remaining) capacity = remaining;
 
-    for (size_t i = 0; i < capacity; ++i)
-        (void)viewbbc_console_add(&editor->console, editor->command_output.lines[next + i]);
+    /* Keep a standalone command with the start of its description. */
+    if (editor->help_visible && will_pause && capacity > 1u) {
+        const size_t last = next + capacity - 1u;
+        const size_t highlight = editor->command_output.highlight_prefix[last];
+        const char *line = editor->command_output.lines[last];
+        const char *following = editor->command_output.lines[last + 1u];
+        if (highlight && highlight == strlen(line) && strncmp(following, "  ", 2u) == 0)
+            --capacity;
+    }
+
+    for (size_t i = 0; i < capacity; ++i) {
+        const size_t index = next + i;
+        (void)viewbbc_console_add_highlighted(&editor->console, editor->command_output.lines[index],
+                                             editor->command_output.highlight_prefix[index]);
+    }
     next += capacity;
     editor->output_page_next = next;
 
     if (next < total && !continuous) {
         (void)viewbbc_console_add(&editor->console,
+                                  editor->screen.cols < 40 ? "More: SPACE or ESC" :
                                   "-- More --  SPACE=continue  ESC=show all");
         editor->output_paging = 1;
         editor->output_paging_continuous = 0;
@@ -911,6 +1234,62 @@ static void command_rowcols(ViewBBCEditor *editor, const ViewBBCParsedCommand *c
                    "Row/column display %s", enabled ? "ON" : "OFF");
 }
 
+static void command_grid_dimension(ViewBBCEditor *editor, const ViewBBCParsedCommand *command) {
+    const int columns = command->type == VIEWBBC_COMMAND_COLUMNS;
+    const char *name = columns ? "Columns" : "Rows";
+    int value = columns ? editor->columns_override : editor->rows_override;
+    if (command->has_argument) {
+        const int minimum = columns ? VIEWBBC_MIN_COLUMN_OVERRIDE : VIEWBBC_MIN_ROW_OVERRIDE;
+        const int maximum = columns ? VIEWBBC_MAX_COLUMN_OVERRIDE : VIEWBBC_MAX_ROW_OVERRIDE;
+        if (!viewbbc_screen_parse_override(command->argument, minimum, maximum, &value)) {
+            (void)viewbbc_output_addf(&editor->command_output, "%s %d-%d/MODE", name, minimum, maximum);
+            return;
+        }
+        if (!viewbbc_editor_set_grid(editor, editor->screen_mode,
+                                     columns ? value : editor->columns_override,
+                                     columns ? editor->rows_override : value)) {
+            set_status(editor, "Grid resize failed");
+            return;
+        }
+        editor->grid_setting_changed = 1;
+    }
+
+    if (value)
+        (void)viewbbc_output_addf(&editor->command_output, "%s: %d", name, value);
+    else
+        (void)viewbbc_output_addf(&editor->command_output, "%s: MODE (%d)", name,
+                                  columns ? editor->screen.cols : editor->screen.rows);
+}
+
+static void command_ruler(ViewBBCEditor *editor, const ViewBBCParsedCommand *command) {
+    if (command->has_argument) {
+        char *end;
+        const long length = strtol(command->argument, &end, 10);
+        if (!isdigit((unsigned char)command->argument[0]) || *end ||
+            length < 1 || length > editor->screen.cols) {
+            (void)viewbbc_output_addf(&editor->command_output, "RULER needs 1-%d", editor->screen.cols);
+            return;
+        }
+        editor->ruler_length = (size_t)length;
+    }
+    (void)viewbbc_output_addf(&editor->command_output, "Ruler: %zu columns",
+                              viewbbc_editor_ruler(editor).length);
+}
+
+static void command_smoothing(ViewBBCEditor *editor, const ViewBBCParsedCommand *command) {
+    if (command->has_argument) {
+        if (ascii_ieq(command->argument, "ON")) editor->smoothing = 1;
+        else if (ascii_ieq(command->argument, "OFF")) editor->smoothing = 0;
+        else {
+            set_status(editor, "Use SMOOTHING ON/OFF");
+            return;
+        }
+        editor->smoothing_changed = 1;
+    }
+    (void)viewbbc_output_addf(&editor->command_output, "Smoothing %s",
+                              editor->smoothing ? "ON" : "OFF");
+}
+
 static void command_ver(ViewBBCEditor *editor, const ViewBBCParsedCommand *command) {
     if (!editor || !command) return;
     if (command->has_argument) {
@@ -1000,6 +1379,16 @@ void viewbbc_editor_execute_command(ViewBBCEditor *editor) {
         case VIEWBBC_COMMAND_ROWCOLS:
             command_rowcols(editor, &command);
             break;
+        case VIEWBBC_COMMAND_COLUMNS:
+        case VIEWBBC_COMMAND_ROWS:
+            command_grid_dimension(editor, &command);
+            break;
+        case VIEWBBC_COMMAND_RULER:
+            command_ruler(editor, &command);
+            break;
+        case VIEWBBC_COMMAND_SMOOTHING:
+            command_smoothing(editor, &command);
+            break;
         case VIEWBBC_COMMAND_VER:
             command_ver(editor, &command);
             break;
@@ -1073,6 +1462,9 @@ void viewbbc_editor_execute_command(ViewBBCEditor *editor) {
             break;
         case VIEWBBC_COMMAND_UNMOUNT:
             command_unmount(editor, &command);
+            break;
+        case VIEWBBC_COMMAND_SIDE:
+            command_side(editor, &command);
             break;
         case VIEWBBC_COMMAND_LIST:
         case VIEWBBC_COMMAND_DIR:

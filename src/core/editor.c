@@ -132,6 +132,53 @@ void viewbbc_editor_set_rowcols(ViewBBCEditor *editor, int enabled) {
     editor->rowcols = enabled ? 1 : 0;
 }
 
+ViewBBCRuler viewbbc_editor_ruler(const ViewBBCEditor *editor) {
+    ViewBBCRuler ruler = {editor->ruler_length ? editor->ruler_length : VIEWBBC_RULER_WIDTH,
+                         0, editor->ruler_pattern};
+    if (ruler.length > (size_t)editor->screen.cols) ruler.length = (size_t)editor->screen.cols;
+    if (ruler.pattern) {
+        const char *left = strchr(ruler.pattern, '>');
+        if (left && (size_t)(left - ruler.pattern) + 1u < ruler.length)
+            ruler.left = (size_t)(left - ruler.pattern);
+    }
+    return ruler;
+}
+
+static void use_current_line_as_ruler(ViewBBCEditor *editor) {
+    const ViewBBCLine *line = &editor->document.lines[editor->cursor_line];
+    size_t length = line->length;
+    while (length && line->data[length - 1u] == ' ') --length;
+    if (!length || length > (size_t)editor->screen.cols) {
+        (void)snprintf(editor->status_message, sizeof(editor->status_message), "Ruler line must fit the screen");
+        return;
+    }
+
+    int has_left = 0;
+    for (size_t i = 0; i < length; ++i) {
+        const uint8_t ch = line->data[i];
+        if (ch == '.' || ch == '*' || ch == ' ') continue;
+        if (ch == '<' && i == length - 1u) continue;
+        if (ch == '>' && !has_left && i < length - 1u) {
+            has_left = 1;
+            continue;
+        }
+        (void)snprintf(editor->status_message, sizeof(editor->status_message), "Ruler uses . * > and final <");
+        return;
+    }
+
+    char *pattern = malloc(length + 1u);
+    if (!pattern) {
+        (void)snprintf(editor->status_message, sizeof(editor->status_message), "No room");
+        return;
+    }
+    memcpy(pattern, line->data, length);
+    pattern[length] = '\0';
+    free(editor->ruler_pattern);
+    editor->ruler_pattern = pattern;
+    editor->ruler_length = length;
+    editor->status_message[0] = '\0';
+}
+
 int viewbbc_editor_resize(ViewBBCEditor *editor, int cols, int rows) {
     if (!editor || cols <= VIEWBBC_BASE_TEXT_X || rows <= VIEWBBC_TEXT_Y) return 0;
     if (!viewbbc_screen_resize(&editor->screen, cols, rows)) return 0;
@@ -139,6 +186,21 @@ int viewbbc_editor_resize(ViewBBCEditor *editor, int cols, int rows) {
     viewbbc_editor_render(editor);
     return 1;
 }
+int viewbbc_editor_set_grid(ViewBBCEditor *editor, int mode, int columns_override, int rows_override) {
+    const ViewBBCScreenMode *info = viewbbc_screen_mode_info(mode);
+    if (!editor || !info) return 0;
+    const int cols = columns_override ? columns_override : info->cols;
+    const int rows = rows_override ? rows_override : info->rows;
+    if (!viewbbc_editor_resize(editor, cols, rows)) return 0;
+
+    editor->screen_mode = mode >= 128 ? mode - 128 : mode;
+    editor->columns_override = columns_override;
+    editor->rows_override = rows_override;
+    editor->command_view_selection_active = 0;
+    editor->command_view_dragging = 0;
+    return 1;
+}
+
 int viewbbc_editor_init(ViewBBCEditor *editor, int cols, int rows) {
     if (!editor) return 0;
     *editor = (ViewBBCEditor){0};
@@ -159,7 +221,8 @@ int viewbbc_editor_init(ViewBBCEditor *editor, int cols, int rows) {
     editor->justify_mode = 1;
     editor->insert_mode = 1;
     editor->fold_mode = 1;
-    editor->screen_mode = 3;
+    editor->screen_mode = VIEWBBC_DEFAULT_SCREEN_MODE;
+    editor->smoothing = 1;
     editor->mode = VIEWBBC_MODE_COMMAND;
     viewbbc_markers_clear(&editor->markers);
     viewbbc_editor_render(editor);
@@ -170,6 +233,7 @@ void viewbbc_editor_destroy(ViewBBCEditor *editor) {
     if (!editor) return;
     if (editor->image_mounted) viewbbc_dfs_close(&editor->mounted_image);
     free(editor->mounted_image_path);
+    free(editor->ruler_pattern);
     free(editor->current_file);
     viewbbc_fs_destroy(&editor->filesystem);
     viewbbc_document_destroy(&editor->document);
@@ -522,9 +586,21 @@ void viewbbc_editor_handle_key(ViewBBCEditor *editor, ViewBBCKey key) {
         case VIEWBBC_KEY_F5:
             editor->cursor_column = current_line_length(editor);
             break;
+        case VIEWBBC_KEY_CTRL_F5:
+            free(editor->ruler_pattern);
+            editor->ruler_pattern = NULL;
+            editor->ruler_length = 0;
+            editor->status_message[0] = '\0';
+            break;
+        case VIEWBBC_KEY_CTRL_F8:
+            use_current_line_as_ruler(editor);
+            if (editor->status_message[0])
+                (void)viewbbc_console_add(&editor->console, editor->status_message);
+            break;
         case VIEWBBC_KEY_TAB: {
+            const ViewBBCRuler ruler = viewbbc_editor_ruler(editor);
             size_t target = 0;
-            if (viewbbc_ruler_next_tab_stop(editor->cursor_column, &target)) {
+            if (viewbbc_ruler_find_tab(&ruler, editor->cursor_column, &target)) {
                 size_t before_length = current_line_length(editor);
                 if (target > before_length &&
                     !viewbbc_document_pad_line_to(&editor->document, editor->cursor_line, target)) {
@@ -588,10 +664,11 @@ void viewbbc_editor_handle_key(ViewBBCEditor *editor, ViewBBCKey key) {
             }
             break;
         case VIEWBBC_KEY_F0: {
-            ViewBBCFormatResult result = viewbbc_format_block(&editor->document, &editor->markers,
+            const ViewBBCRuler ruler = viewbbc_editor_ruler(editor);
+            ViewBBCFormatResult result = viewbbc_format_block_with_ruler(&editor->document, &editor->markers,
                                                                editor->cursor_line, editor->format_mode,
                                                                editor->justify_mode,
-                                                               &editor->cursor_line, &editor->cursor_column);
+                                                               &editor->cursor_line, &editor->cursor_column, &ruler);
             if (result == VIEWBBC_FORMAT_OK) {
                 editor->status_message[0] = '\0';
                 editor->file_modified = 1;

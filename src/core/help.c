@@ -5,14 +5,16 @@
 
 static const ViewBBCHelpEntry help_entries[] = {
     { VIEWBBC_HELP_FILE_SYSTEM, "LOAD <filename>",        "Load from the active filesystem" },
+    { VIEWBBC_HELP_FILE_SYSTEM, "Drop text file (SDL3)", "Open a local text file in the editor" },
     { VIEWBBC_HELP_FILE_SYSTEM, "SAVE [filename]",       "Save to the active filesystem" },
     { VIEWBBC_HELP_FILE_SYSTEM, "MOUNT [SSD|DSD] <file>","Mount a BBC DFS disc image read only" },
     { VIEWBBC_HELP_FILE_SYSTEM, "UNMOUNT",               "Unmount the current DFS disc image" },
+    { VIEWBBC_HELP_FILE_SYSTEM, "SIDE [0|1]",             "Show/select the mounted BBC disc image side" },
     { VIEWBBC_HELP_FILE_SYSTEM, "LIST",                  "List the active filesystem" },
     { VIEWBBC_HELP_FILE_SYSTEM, "*.",                    "List the active filesystem" },
     { VIEWBBC_HELP_FILE_SYSTEM, "*CAT",                  "List the active filesystem" },
-    { VIEWBBC_HELP_FILE_SYSTEM, "DIR [/A /B /W]",        "DOS-style directory listing" },
-    { VIEWBBC_HELP_FILE_SYSTEM, "LS [-a -l]",            "Unix-style directory listing" },
+    { VIEWBBC_HELP_FILE_SYSTEM, "DIR [filespec] [/A /B /W]", "DOS-style directory listing; wildcards supported" },
+    { VIEWBBC_HELP_FILE_SYSTEM, "LS [*.dir] [-l]",       "List selected DFS side; optionally filter directory" },
     { VIEWBBC_HELP_FILE_SYSTEM, "CD [path]",             "Show or change current folder/directory" },
 
     { VIEWBBC_HELP_EDITING, "?",                         "Show this command list" },
@@ -39,7 +41,11 @@ static const ViewBBCHelpEntry help_entries[] = {
     { VIEWBBC_HELP_EDITING, "FOLD [0|1]",                 "Show or set case folding for CHANGE/REPLACE" },
     { VIEWBBC_HELP_EDITING, "FORMAT [m1 m2]",             "Format all text or a marked range" },
     { VIEWBBC_HELP_EDITING, "SCREEN",                    "Display the document on screen" },
-    { VIEWBBC_HELP_CONFIGURATION, "MODE [3]",                  "Show/set VIEW screen mode (mode 3 supported)" },
+    { VIEWBBC_HELP_CONFIGURATION, "MODE [0-7|128-135]", "Show/set BBC text mode. 128-135 alias 0-7." },
+    { VIEWBBC_HELP_CONFIGURATION, "COLUMN [40-160|MODE]", "Show/set columns. MODE follows screen mode. Saved." },
+    { VIEWBBC_HELP_CONFIGURATION, "ROW [25-50|MODE]", "Show/set rows. MODE follows screen mode. Saved." },
+    { VIEWBBC_HELP_CONFIGURATION, "RULER [n]", "Show/set ruler length up to the number of screen columns" },
+    { VIEWBBC_HELP_CONFIGURATION, "SMOOTHING [ON|OFF]", "Show/set SDL font smoothing. Default ON. Saved in config." },
     { VIEWBBC_HELP_CONFIGURATION, "SETUP [FKW]",              "Set/report Format, Justify and insert states" },
     { VIEWBBC_HELP_EDITING, "EXIT",                      "Exit BeebView" },
     { VIEWBBC_HELP_EDITING, "QUIT",                      "Exit BeebView" }

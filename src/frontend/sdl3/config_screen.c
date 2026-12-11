@@ -51,18 +51,28 @@ static ViewBBCPhysicalKey physical_from_sdl(SDL_Keycode sym, SDL_Keymod mod) {
     return p;
 }
 
-static void draw_char(SDL_Renderer *r,int x,int y,unsigned char ch,float scale,int reverse) {
-    float cw=VIEWBBC_BITMAP_FONT_WIDTH*scale,chh=VIEWBBC_BITMAP_FONT_HEIGHT*scale;
-    SDL_FRect bg={(float)x*cw,(float)y*chh,cw,chh};
-    Uint8 back=reverse?255:0, fore=reverse?0:255;
-    SDL_SetRenderDrawColor(r,back,back,back,255); SDL_RenderFillRect(r,&bg);
-    if(ch<32||ch>126)return;
-    const uint16_t *g=viewbbc_bitmap_font_glyph(ch); SDL_SetRenderDrawColor(r,fore,fore,fore,255);
-    for(int gy=0;gy<VIEWBBC_BITMAP_FONT_HEIGHT;++gy)for(int gx=0;gx<VIEWBBC_BITMAP_FONT_WIDTH;++gx)
-        if(g[gy]&(uint16_t)(0x8000u>>gx)){SDL_FRect px={bg.x+gx*scale,bg.y+gy*scale,scale,scale};SDL_RenderFillRect(r,&px);}
+static void draw_char(SDL_Renderer *renderer, SDL_Texture *font, int x, int y,
+                      unsigned char ch, float scale, int reverse) {
+    const float width = VIEWBBC_BITMAP_FONT_WIDTH * scale;
+    const float height = VIEWBBC_BITMAP_FONT_HEIGHT * scale;
+    const SDL_FRect cell = { (float)x * width, (float)y * height, width, height };
+    viewbbc_bitmap_font_draw(renderer, font, VIEWBBC_FONT_TELETEXT, ch, reverse, &cell);
 }
-static void text(SDL_Renderer*r,int x,int y,const char*s,float sc,int rev){for(int i=0;s&&s[i]&&x+i<COLS;++i)draw_char(r,x+i,y,(unsigned char)s[i],sc,rev);}
-static void clear_row(SDL_Renderer*r,int y,float sc,int rev){for(int x=0;x<COLS;++x)draw_char(r,x,y,' ',sc,rev);}
+
+static void text(SDL_Renderer *renderer, SDL_Texture *font, int x, int y,
+                 const char *str, float scale, int reverse) {
+    for (int i = 0; str && str[i] && x + i < COLS; ++i)
+        draw_char(renderer, font, x + i, y, (unsigned char)str[i], scale, reverse);
+}
+
+static void clear_row(SDL_Renderer *renderer, int y, float scale, int reverse) {
+    const SDL_FRect row = { 0, (float)y * VIEWBBC_BITMAP_FONT_HEIGHT * scale,
+                           COLS * VIEWBBC_BITMAP_FONT_WIDTH * scale,
+                           VIEWBBC_BITMAP_FONT_HEIGHT * scale };
+    const Uint8 bg = reverse ? 255 : 0;
+    SDL_SetRenderDrawColor(renderer, bg, bg, bg, 255);
+    SDL_RenderFillRect(renderer, &row);
+}
 
 static int build_items(Item *it) {
     int n=0;
@@ -87,19 +97,40 @@ static void item_value(const ViewBBCConfig*c,const Item*i,char*out,size_t n){
     else if(i->type==ITEM_FONT)snprintf(out,n,"%s",c->font);else snprintf(out,n,"%d",c->font_size);
 }
 
-static void render(SDL_Renderer*r,const ViewBBCConfig*c,const Item*items,int count,int selected,int top,int capture,const char*status,float sc){
-    SDL_SetRenderDrawColor(r,0,0,0,255);SDL_RenderClear(r);
-    text(r,0,0,"BeebView Configuration",sc,0); text(r,0,1,"Up/Down navigate  Enter/click edit  Esc cancels an edit",sc,0);
-    text(r,0,2,"Bindings may have aliases. Bare arrows/Escape are fixed; bare character/control keys are reserved.",sc,0);
-    for(int row=0;row<VISIBLE_ROWS;++row){int idx=top+row;int y=FIRST_ROW+row;clear_row(r,y,sc,idx==selected);if(idx>=count)continue;char val[520],line[96];item_value(c,&items[idx],val,sizeof(val));snprintf(line,sizeof(line),"%-36.36s [%-38.38s]",items[idx].label,val);text(r,0,y,line,sc,idx==selected);}
-    clear_row(r,22,sc,0); if(status&&*status)text(r,0,22,status,sc,0); else if(capture)text(r,0,22,"Waiting for input...",sc,0);
-    clear_row(r,23,sc,0);text(r,0,23,"[ ACCEPT ]",sc,selected==count);text(r,14,23,"[ CANCEL ]",sc,selected==count+1);
-    clear_row(r,24,sc,0);text(r,0,24,"Changes are written to viewbeeb.conf only when ACCEPT is chosen.",sc,0);SDL_RenderPresent(r);
+static void render(SDL_Renderer *renderer, SDL_Texture *font, const ViewBBCConfig *config,
+                   const Item *items, int count, int selected, int top, int capture,
+                   const char *status, float scale) {
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+    SDL_RenderClear(renderer);
+    text(renderer, font, 0, 0, "BeebView Configuration", scale, 0);
+    text(renderer, font, 0, 1, "Up/Down navigate  Enter/click edit  Esc cancels an edit", scale, 0);
+    text(renderer, font, 0, 2,
+         "Bindings may have aliases. Bare arrows/Escape are fixed; bare character/control keys are reserved.",
+         scale, 0);
+
+    for (int row = 0; row < VISIBLE_ROWS; ++row) {
+        const int index = top + row;
+        const int y = FIRST_ROW + row;
+        const int reverse = index == selected;
+        clear_row(renderer, y, scale, reverse);
+        if (index >= count) continue;
+        char value[520], line[96];
+        item_value(config, &items[index], value, sizeof(value));
+        snprintf(line, sizeof(line), "%-36.36s [%-38.38s]", items[index].label, value);
+        text(renderer, font, 0, y, line, scale, reverse);
+    }
+
+    if (status && *status) text(renderer, font, 0, 22, status, scale, 0);
+    else if (capture) text(renderer, font, 0, 22, "Waiting for input...", scale, 0);
+    text(renderer, font, 0, 23, "[ ACCEPT ]", scale, selected == count);
+    text(renderer, font, 14, 23, "[ CANCEL ]", scale, selected == count + 1);
+    text(renderer, font, 0, 24, "Changes are written to viewbeeb.conf only when ACCEPT is chosen.", scale, 0);
+    SDL_RenderPresent(renderer);
 }
 
 static int mouse_cell(SDL_Renderer*r,float wx,float wy,int*wcx,int*wcy,float cw,float ch){float x,y;if(!SDL_RenderCoordinatesFromWindow(r,wx,wy,&x,&y))return 0;*wcx=(int)(x/cw);*wcy=(int)(y/ch);return 1;}
 
-static int choose_printer(SDL_Renderer *r, ViewBBCConfig *c, float sc, char *status, size_t status_size) {
+static int choose_printer(SDL_Renderer *r, SDL_Texture **font, ViewBBCConfig *c, float sc, char *status, size_t status_size) {
     ViewBBCPrinterInfo printers[VIEWBBC_PRINTER_LIST_MAX];
     size_t count = 0;
     char msg[192] = {0};
@@ -117,8 +148,8 @@ static int choose_printer(SDL_Renderer *r, ViewBBCConfig *c, float sc, char *sta
     for (;;) {
         SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
         SDL_RenderClear(r);
-        text(r, 0, 0, "Choose printer", sc, 0);
-        text(r, 0, 1, "Up/Down select   Enter accepts   Esc cancels", sc, 0);
+        text(r, *font, 0, 0, "Choose printer", sc, 0);
+        text(r, *font, 0, 1, "Up/Down select   Enter accepts   Esc cancels", sc, 0);
         int top = selected > 18 ? selected - 18 : 0;
         for (int row = 0; row < 19; ++row) {
             int idx = top + row;
@@ -127,10 +158,14 @@ static int choose_printer(SDL_Renderer *r, ViewBBCConfig *c, float sc, char *sta
             char line[78];
             snprintf(line, sizeof(line), "%-40s %-12s %s", printers[idx].name,
                      printers[idx].is_default ? "[default]" : "", printers[idx].status);
-            text(r, 0, 3 + row, line, sc, idx == selected);
+            text(r, *font, 0, 3 + row, line, sc, idx == selected);
         }
         SDL_RenderPresent(r);
         if (!SDL_WaitEvent(&e)) return 0;
+        if (e.type == SDL_EVENT_RENDER_DEVICE_RESET) {
+            viewbbc_bitmap_font_reset(r, font, c->smoothing);
+            continue;
+        }
         if (e.type == SDL_EVENT_QUIT) return 0;
         if (e.type != SDL_EVENT_KEY_DOWN) continue;
         if (e.key.key == SDLK_ESCAPE || e.key.key == SDLK_F12) return 0;
@@ -144,12 +179,23 @@ static int choose_printer(SDL_Renderer *r, ViewBBCConfig *c, float sc, char *sta
     }
 }
 
-int viewbbc_config_screen_run(SDL_Window *window, SDL_Renderer *renderer, ViewBBCConfig *config,float scale,int lw,int lh) {
-    (void)lw;(void)lh; if(!window||!renderer||!config)return 0;
+int viewbbc_config_screen_run(SDL_Window *window, SDL_Renderer *renderer,
+                              SDL_Texture **font, ViewBBCConfig *config) {
+    const float scale = 1.0f;
+    if (!window || !renderer || !font || !config) return 0;
     ViewBBCConfig work=*config; Item items[MAX_ITEMS]; int count=build_items(items),selected=0,top=0,capture=0,text_edit=0; char edit[VIEWBBC_CONFIG_VALUE_MAX+1]={0},status[160]={0};
     const float cw=VIEWBBC_BITMAP_FONT_WIDTH*scale,ch=VIEWBBC_BITMAP_FONT_HEIGHT*scale; SDL_Event e;
-    for(;;){if(selected<top)top=selected;if(selected>=top+VISIBLE_ROWS)top=selected-VISIBLE_ROWS+1;if(top<0)top=0;if(top>count-VISIBLE_ROWS&&count>VISIBLE_ROWS)top=count-VISIBLE_ROWS;render(renderer,&work,items,count,selected,top,capture,status,scale);
+    for (;;) {
+        if (selected < top) top = selected;
+        if (selected >= top + VISIBLE_ROWS) top = selected - VISIBLE_ROWS + 1;
+        if (top < 0) top = 0;
+        if (top > count - VISIBLE_ROWS && count > VISIBLE_ROWS) top = count - VISIBLE_ROWS;
+        render(renderer, *font, &work, items, count, selected, top, capture, status, scale);
         if(!SDL_WaitEvent(&e))return 0;
+        if (e.type == SDL_EVENT_RENDER_DEVICE_RESET) {
+            viewbbc_bitmap_font_reset(renderer, font, work.smoothing);
+            continue;
+        }
         if(e.type==SDL_EVENT_QUIT)return 0;
         if(capture && e.type==SDL_EVENT_MOUSE_BUTTON_DOWN){
             if(items[selected].type!=ITEM_MOUSE){snprintf(status,sizeof(status),"Mouse clicks can only be assigned to mouse actions");continue;}
@@ -198,7 +244,7 @@ int viewbbc_config_screen_run(SDL_Window *window, SDL_Renderer *renderer, ViewBB
         if(selected==count){if(viewbbc_config_save(&work)){*config=work;return 1;}snprintf(status,sizeof(status),"Could not write viewbeeb.conf");continue;}
         if(selected==count+1)return 0;
         if(items[selected].type==ITEM_PRINT_DEST){if(strncmp(work.print_target,"printer:",8u)==0)snprintf(work.print_target,sizeof(work.print_target),"file");else snprintf(work.print_target,sizeof(work.print_target),"printer:default");status[0]='\0';continue;}
-        if(items[selected].type==ITEM_PRINTER){if(strncmp(work.print_target,"printer:",8u)!=0){snprintf(status,sizeof(status),"Select Printer as the destination first");continue;}choose_printer(renderer,&work,scale,status,sizeof(status));continue;}
+        if(items[selected].type==ITEM_PRINTER){if(strncmp(work.print_target,"printer:",8u)!=0){snprintf(status,sizeof(status),"Select Printer as the destination first");continue;}choose_printer(renderer,font,&work,scale,status,sizeof(status));continue;}
         if(items[selected].type==ITEM_KEY){capture=1;snprintf(status,sizeof(status),"Press an additional key binding (Esc cancels capture)");continue;}
         if(items[selected].type==ITEM_MOUSE){capture=1;snprintf(status,sizeof(status),"Click mouse button 1-6, optionally with Ctrl/Shift/Alt");continue;}
         item_value(&work,&items[selected],edit,sizeof(edit));text_edit=1;capture=1;snprintf(status,sizeof(status),"Type a new value; Enter accepts, Esc cancels");

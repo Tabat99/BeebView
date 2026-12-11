@@ -143,11 +143,16 @@ void viewbbc_ncurses_render(const ViewBBCScreen *screen) {
 
     int rows = screen->rows < max_y ? screen->rows : max_y;
     int cols = screen->cols < max_x ? screen->cols : max_x;
+    if (rows <= 0 || cols <= 0) return;
+    const int focus_y = screen->cursor_visible ? screen->cursor_y : screen->rows - 1;
+    const int top = focus_y >= rows ? focus_y - rows + 1 : 0;
+    const int left = screen->cursor_visible && screen->cursor_x >= cols
+                   ? screen->cursor_x - cols + 1 : 0;
 
     for (int y = 0; y < rows; ++y) {
         move(y, 0);
         for (int x = 0; x < cols; ++x) {
-            ViewBBCCell cell = viewbbc_screen_get(screen, x, y);
+            ViewBBCCell cell = viewbbc_screen_get(screen, left + x, top + y);
             if (cell.attr & VIEWBBC_ATTR_REVERSE) attron(A_REVERSE);
             if (cell.attr & VIEWBBC_ATTR_BOLD) attron(A_BOLD);
             addch((chtype)(cell.ch <= 0x7f ? cell.ch : '?'));
@@ -156,10 +161,12 @@ void viewbbc_ncurses_render(const ViewBBCScreen *screen) {
         }
     }
 
-    if (screen->cursor_visible && screen->cursor_y >= 0 && screen->cursor_x >= 0 &&
-        screen->cursor_y < max_y && screen->cursor_x < max_x) {
+    const int cursor_y = screen->cursor_y - top;
+    const int cursor_x = screen->cursor_x - left;
+    if (screen->cursor_visible && cursor_y >= 0 && cursor_x >= 0 &&
+        cursor_y < rows && cursor_x < cols) {
         (void)curs_set(1);
-        move(screen->cursor_y, screen->cursor_x);
+        move(cursor_y, cursor_x);
     } else {
         (void)curs_set(0);
     }

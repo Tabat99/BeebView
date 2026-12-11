@@ -4,10 +4,10 @@
 #include <string.h>
 
 static const char *const command_names[] = {
-    "BUFFERSIZE", "CD", "CHANGE", "CLEAR", "CLS", "CONFIG", "COUNT",
+    "BUFFERSIZE", "CD", "CHANGE", "CLEAR", "CLS", "COLUMNS", "CONFIG", "COUNT",
     "DIR", "EXIT", "EXPORT", "FOLD", "FORMAT", "HELP", "LIST", "LOAD",
     "LINENUMS", "LS", "MODE", "MOUNT", "NEW", "PRINT", "QUIT", "READ", "REPLACE",
-    "ROWCOLS", "SAVE", "SCREEN", "SEARCH", "SETUP", "UNMOUNT", "VER", "WRITE"
+    "ROWCOLS", "ROWS", "RULER", "SAVE", "SCREEN", "SEARCH", "SETUP", "SIDE", "SMOOTHING", "UNMOUNT", "VER", "WRITE"
 };
 
 size_t viewbbc_command_name_count(void) {
@@ -157,6 +157,12 @@ int viewbbc_command_parse(const char *line, ViewBBCParsedCommand *out) {
     else if (ascii_ieq(command, command_len, "SETUP")) out->type = VIEWBBC_COMMAND_SETUP;
     else if (ascii_ieq(command, command_len, "BUFFERSIZE")) out->type = VIEWBBC_COMMAND_BUFFERSIZE;
     else if (ascii_ieq(command, command_len, "LINENUMS")) out->type = VIEWBBC_COMMAND_LINENUMS;
+    else if (ascii_ieq(command, command_len, "COLUMNS") ||
+             ascii_ieq(command, command_len, "COLUMN")) out->type = VIEWBBC_COMMAND_COLUMNS;
+    else if (ascii_ieq(command, command_len, "ROWS") ||
+             ascii_ieq(command, command_len, "ROW")) out->type = VIEWBBC_COMMAND_ROWS;
+    else if (ascii_ieq(command, command_len, "RULER")) out->type = VIEWBBC_COMMAND_RULER;
+    else if (ascii_ieq(command, command_len, "SMOOTHING")) out->type = VIEWBBC_COMMAND_SMOOTHING;
     else if (ascii_ieq(command, command_len, "ROWCOLS")) out->type = VIEWBBC_COMMAND_ROWCOLS;
     else if (ascii_ieq(command, command_len, "VER")) out->type = VIEWBBC_COMMAND_VER;
     else if (ascii_ieq(command, command_len, "HELP") || ascii_ieq(command, command_len, "?")) out->type = VIEWBBC_COMMAND_HELP;
@@ -167,6 +173,7 @@ int viewbbc_command_parse(const char *line, ViewBBCParsedCommand *out) {
     else if (ascii_ieq(command, command_len, "UNMOUNT")) out->type = VIEWBBC_COMMAND_UNMOUNT;
     else if (ascii_ieq(command, command_len, "LIST") || ascii_ieq(command, command_len, "*.") || ascii_ieq(command, command_len, "*CAT")) out->type = VIEWBBC_COMMAND_LIST;
     else if (ascii_ieq(command, command_len, "DIR")) out->type = VIEWBBC_COMMAND_DIR;
+    else if (ascii_ieq(command, command_len, "SIDE")) out->type = VIEWBBC_COMMAND_SIDE;
     else if (ascii_ieq(command, command_len, "LS")) out->type = VIEWBBC_COMMAND_LS;
     else if (ascii_ieq(command, command_len, "CD")) out->type = VIEWBBC_COMMAND_CD;
     else if (ascii_ieq(command, command_len, "EXIT")) out->type = VIEWBBC_COMMAND_EXIT;

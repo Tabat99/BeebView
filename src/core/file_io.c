@@ -82,7 +82,7 @@ int viewbbc_file_read_all(const char *path,
     return 1;
 }
 
-int viewbbc_file_load_document(const char *path, ViewBBCDocument *document) {
+static int load_document(const char *path, ViewBBCDocument *document, int text_only) {
     if (!path || !document) return 0;
 
     size_t max_read = viewbbc_document_workspace_limit(document);
@@ -94,9 +94,19 @@ int viewbbc_file_load_document(const char *path, ViewBBCDocument *document) {
     uint8_t *data = NULL;
     size_t length = 0;
     if (!viewbbc_file_read_all(path, &data, &length, max_read)) return 0;
-    int ok = viewbbc_document_load_bytes(document, data, length);
+    /* Preserve the editor's byte-based text format and reject embedded NULs. */
+    int ok = (!text_only || !memchr(data, 0, length)) &&
+             viewbbc_document_load_bytes(document, data, length);
     free(data);
     return ok;
+}
+
+int viewbbc_file_load_document(const char *path, ViewBBCDocument *document) {
+    return load_document(path, document, 0);
+}
+
+int viewbbc_file_load_text_document(const char *path, ViewBBCDocument *document) {
+    return load_document(path, document, 1);
 }
 
 int viewbbc_file_save_document(const char *path, const ViewBBCDocument *document) {

@@ -50,10 +50,21 @@ static int buffer_put(ByteBuffer *buffer, uint8_t ch) {
     return buffer_append(buffer, &ch, 1u);
 }
 
-static int boundary_line(const ViewBBCDocument *doc, size_t line) {
-    size_t length = viewbbc_document_line_length(doc, line);
+static int boundary_line(const ViewBBCDocument *doc, size_t line, const ViewBBCRuler *ruler) {
+    const ViewBBCLine *source = &doc->lines[line];
+    const size_t length = source->length;
     if (length == 0) return 1;
-    uint8_t ch = viewbbc_document_char_at(doc, line, 0u);
+    if (ruler->pattern) {
+        size_t trimmed = length;
+        while (trimmed && source->data[trimmed - 1u] == ' ') --trimmed;
+        if (trimmed == strlen(ruler->pattern) && memcmp(source->data, ruler->pattern, trimmed) == 0)
+            return 1;
+    }
+    const size_t left = ruler->left;
+    size_t column = 0;
+    while (column < left && column < length && viewbbc_document_char_at(doc, line, column) == ' ') ++column;
+    if (column == length) return 1;
+    uint8_t ch = viewbbc_document_char_at(doc, line, column);
     return ch == ' ' || ch == '\t';
 }
 
@@ -92,16 +103,18 @@ static int collect_words(const ViewBBCDocument *doc, size_t first, size_t last,
 
 static int append_formatted_line(ByteBuffer *out, const Word *words,
                                  size_t first, size_t count, int justify,
-                                 int final_line) {
+                                 int final_line, const ViewBBCRuler *ruler) {
     if (count == 0) return 1;
     size_t chars = 0;
     for (size_t i = 0; i < count; ++i) {
         if (!checked_add(chars, words[first + i].length, &chars)) return 0;
     }
+    for (size_t i = 0; i < ruler->left; ++i) if (!buffer_put(out, ' ')) return 0;
+    const size_t width = ruler->length - ruler->left;
     size_t gaps = count - 1u;
     size_t spaces = gaps;
-    if (justify && !final_line && gaps > 0 && chars + gaps < VIEWBBC_RULER_WIDTH)
-        spaces = VIEWBBC_RULER_WIDTH - chars;
+    if (justify && !final_line && gaps > 0 && chars + gaps < width)
+        spaces = width - chars;
 
     size_t base = gaps ? spaces / gaps : 0u;
     size_t extra = gaps ? spaces % gaps : 0u;
@@ -116,7 +129,8 @@ static int append_formatted_line(ByteBuffer *out, const Word *words,
 }
 
 static int format_words(const Word *words, size_t count, int justify,
-                        ByteBuffer *out, size_t *line_count_out) {
+                        ByteBuffer *out, size_t *line_count_out, const ViewBBCRuler *ruler) {
+    const size_t width = ruler->length - ruler->left;
     *line_count_out = 0;
     size_t first = 0;
     while (first < count) {
@@ -126,8 +140,8 @@ static int format_words(const Word *words, size_t count, int justify,
             size_t word_len = words[first + n].length;
             size_t needed = word_len;
             if (n > 0 && !checked_add(needed, 1u, &needed)) return 0;
-            if (n > 0 && (line_chars > VIEWBBC_RULER_WIDTH || needed > VIEWBBC_RULER_WIDTH - line_chars)) break;
-            if (n == 0 && word_len > VIEWBBC_RULER_WIDTH) {
+            if (n > 0 && (line_chars > width || needed > width - line_chars)) break;
+            if (n == 0 && word_len > width) {
                 n = 1u;
                 line_chars = word_len;
                 break;
@@ -137,7 +151,7 @@ static int format_words(const Word *words, size_t count, int justify,
         }
         if (n == 0) return 0;
         int final_line = first + n == count;
-        if (!append_formatted_line(out, words, first, n, justify, final_line)) return 0;
+        if (!append_formatted_line(out, words, first, n, justify, final_line, ruler)) return 0;
         ++*line_count_out;
         first += n;
         if (!final_line && !buffer_put(out, '\r')) return 0;
@@ -170,20 +184,17 @@ static void update_markers(ViewBBCMarkers *markers, size_t first, size_t old_las
     }
 }
 
-ViewBBCFormatResult viewbbc_format_block(ViewBBCDocument *doc,
-                                         ViewBBCMarkers *markers,
-                                         size_t start_line,
-                                         int format_mode,
-                                         int justify,
-                                         size_t *cursor_line,
-                                         size_t *cursor_column) {
-    if (!doc || !markers || !cursor_line || !cursor_column) return VIEWBBC_FORMAT_NOTHING;
+ViewBBCFormatResult viewbbc_format_block_with_ruler(
+    ViewBBCDocument *doc, ViewBBCMarkers *markers, size_t start_line, int format_mode,
+    int justify, size_t *cursor_line, size_t *cursor_column, const ViewBBCRuler *ruler) {
+    if (!doc || !markers || !cursor_line || !cursor_column || !ruler || ruler->length <= ruler->left)
+        return VIEWBBC_FORMAT_NOTHING;
     if (!format_mode) return VIEWBBC_FORMAT_MODE_OFF;
     size_t line_count = viewbbc_document_line_count(doc);
-    if (start_line >= line_count || boundary_line(doc, start_line)) return VIEWBBC_FORMAT_NOTHING;
+    if (start_line >= line_count || boundary_line(doc, start_line, ruler)) return VIEWBBC_FORMAT_NOTHING;
 
     size_t end_line = start_line + 1u;
-    while (end_line < line_count && !boundary_line(doc, end_line)) ++end_line;
+    while (end_line < line_count && !boundary_line(doc, end_line, ruler)) ++end_line;
 
     Word *words = NULL;
     size_t word_count = 0;
@@ -192,7 +203,7 @@ ViewBBCFormatResult viewbbc_format_block(ViewBBCDocument *doc,
 
     ByteBuffer formatted = {0};
     size_t formatted_lines = 0;
-    if (!format_words(words, word_count, justify, &formatted, &formatted_lines)) {
+    if (!format_words(words, word_count, justify, &formatted, &formatted_lines, ruler)) {
         free(words); free(formatted.data); return VIEWBBC_FORMAT_NO_MEMORY;
     }
 
@@ -210,7 +221,7 @@ ViewBBCFormatResult viewbbc_format_block(ViewBBCDocument *doc,
     }
     update_markers(markers, start_line, end_line, formatted_lines);
     *cursor_line = start_line;
-    *cursor_column = 0u;
+    *cursor_column = ruler->left;
 
     free(words);
     free(formatted.data);
@@ -275,32 +286,29 @@ static int fmt_export_document(const ViewBBCDocument *doc, uint8_t **data_out, s
     return 1;
 }
 
-static ViewBBCFormatResult format_all_in_document(ViewBBCDocument *doc, int justify) {
+static ViewBBCFormatResult format_all_in_document(ViewBBCDocument *doc, int justify, const ViewBBCRuler *ruler) {
     ViewBBCMarkers scratch;
     viewbbc_markers_clear(&scratch);
     size_t line = 0;
     while (line < viewbbc_document_line_count(doc)) {
-        if (boundary_line(doc, line)) { ++line; continue; }
+        if (boundary_line(doc, line, ruler)) { ++line; continue; }
         size_t cursor_line = line, cursor_column = 0;
-        ViewBBCFormatResult result = viewbbc_format_block(doc, &scratch, line, 1, justify,
-                                                           &cursor_line, &cursor_column);
+        ViewBBCFormatResult result = viewbbc_format_block_with_ruler(doc, &scratch, line, 1, justify,
+                                                           &cursor_line, &cursor_column, ruler);
         if (result == VIEWBBC_FORMAT_NO_MEMORY) return result;
         if (result != VIEWBBC_FORMAT_OK) { ++line; continue; }
         line = cursor_line;
-        while (line < viewbbc_document_line_count(doc) && !boundary_line(doc, line)) ++line;
+        while (line < viewbbc_document_line_count(doc) && !boundary_line(doc, line, ruler)) ++line;
     }
     return VIEWBBC_FORMAT_OK;
 }
 
-ViewBBCFormatResult viewbbc_format_global(ViewBBCDocument *doc,
-                                          ViewBBCMarkers *markers,
-                                          int has_range,
-                                          unsigned first_marker,
-                                          unsigned second_marker,
-                                          int justify,
-                                          size_t *cursor_line,
-                                          size_t *cursor_column) {
-    if (!doc || !markers || !cursor_line || !cursor_column) return VIEWBBC_FORMAT_NOTHING;
+ViewBBCFormatResult viewbbc_format_global_with_ruler(
+    ViewBBCDocument *doc, ViewBBCMarkers *markers, int has_range, unsigned first_marker,
+    unsigned second_marker, int justify, size_t *cursor_line, size_t *cursor_column,
+    const ViewBBCRuler *ruler) {
+    if (!doc || !markers || !cursor_line || !cursor_column || !ruler || ruler->length <= ruler->left)
+        return VIEWBBC_FORMAT_NOTHING;
 
     size_t source_length = viewbbc_document_bytes_used(doc);
     size_t start = 0, end = source_length;
@@ -323,7 +331,7 @@ ViewBBCFormatResult viewbbc_format_global(ViewBBCDocument *doc,
     if (!viewbbc_document_load_bytes(&selected, source + start, end - start)) {
         viewbbc_document_destroy(&selected); free(source); return VIEWBBC_FORMAT_NO_MEMORY;
     }
-    ViewBBCFormatResult result = format_all_in_document(&selected, justify);
+    ViewBBCFormatResult result = format_all_in_document(&selected, justify, ruler);
     if (result != VIEWBBC_FORMAT_OK) {
         viewbbc_document_destroy(&selected); free(source); return result;
     }
@@ -379,4 +387,21 @@ ViewBBCFormatResult viewbbc_format_global(ViewBBCDocument *doc,
     }
     free(rebuilt); free(formatted); free(source);
     return VIEWBBC_FORMAT_OK;
+}
+
+
+ViewBBCFormatResult viewbbc_format_block(ViewBBCDocument *doc, ViewBBCMarkers *markers,
+                                         size_t start_line, int format_mode, int justify,
+                                         size_t *cursor_line, size_t *cursor_column) {
+    const ViewBBCRuler ruler = {VIEWBBC_RULER_WIDTH, 0, NULL};
+    return viewbbc_format_block_with_ruler(doc, markers, start_line, format_mode, justify,
+                                          cursor_line, cursor_column, &ruler);
+}
+
+ViewBBCFormatResult viewbbc_format_global(ViewBBCDocument *doc, ViewBBCMarkers *markers,
+                                          int has_range, unsigned first_marker, unsigned second_marker,
+                                          int justify, size_t *cursor_line, size_t *cursor_column) {
+    const ViewBBCRuler ruler = {VIEWBBC_RULER_WIDTH, 0, NULL};
+    return viewbbc_format_global_with_ruler(doc, markers, has_range, first_marker, second_marker,
+                                           justify, cursor_line, cursor_column, &ruler);
 }

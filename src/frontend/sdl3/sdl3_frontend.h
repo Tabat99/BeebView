@@ -34,13 +34,12 @@ typedef struct {
 
 int viewbbc_sdl3_init(const ViewBBCConfig *config);
 void viewbbc_sdl3_shutdown(void);
-void viewbbc_sdl3_render(const ViewBBCScreen *screen);
-void viewbbc_sdl3_get_grid_size(int *cols, int *rows);
+void viewbbc_sdl3_render(const ViewBBCScreen *screen, int mode);
 void viewbbc_sdl3_apply_config(const ViewBBCConfig *config);
 int viewbbc_sdl3_run_config(ViewBBCConfig *config);
 int viewbbc_sdl3_wait_input(ViewBBCKey *key, uint32_t *ch, int *is_text,
                             ViewBBCSDLMouseEvent *mouse,
-                            ViewBBCSDLClipboardAction *clipboard_action);
+                            ViewBBCSDLClipboardAction *clipboard_action, char **dropped_file);
 int viewbbc_sdl3_set_clipboard_text(const char *text);
 char *viewbbc_sdl3_get_clipboard_text(void);
 int viewbbc_sdl3_set_primary_selection_text(const char *text);

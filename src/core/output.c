@@ -23,6 +23,7 @@ int viewbbc_output_add(ViewBBCCommandOutput *output, const char *text) {
     }
     memcpy(output->lines[output->line_count], text, length);
     output->lines[output->line_count][length] = '\0';
+    output->highlight_prefix[output->line_count] = 0;
     output->line_count++;
     return 1;
 }

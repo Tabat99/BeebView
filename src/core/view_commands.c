@@ -32,6 +32,11 @@ static int dfs_qualify_name(const ViewBBCEditor *editor,
         drive_prefix[2] = '.';
         drive_prefix[3] = '\0';
         name += 3;
+    } else {
+        drive_prefix[0] = ':';
+        drive_prefix[1] = editor->filesystem.dfs_drive == 1 ? '2' : '0';
+        drive_prefix[2] = '.';
+        drive_prefix[3] = '\0';
     }
 
     if (strchr(name, '.')) {
@@ -39,9 +44,32 @@ static int dfs_qualify_name(const ViewBBCEditor *editor,
         return n >= 0 && (size_t)n < out_size;
     }
 
+    if (editor->filesystem.dfs_directory == '*') return 0;
     int n = snprintf(out, out_size, "%s%c.%s",
                      drive_prefix, editor->filesystem.dfs_directory, name);
     return n >= 0 && (size_t)n < out_size;
+}
+
+static const ViewBBCDFSFile *dfs_find_active_file(const ViewBBCEditor *editor, const char *name) {
+    if (!editor || !name || !*name) return NULL;
+    char qualified[64];
+    if (dfs_qualify_name(editor, name, qualified, sizeof(qualified)))
+        return viewbbc_dfs_find_file(&editor->mounted_image, qualified);
+    if (editor->filesystem.dfs_directory != '*' || strchr(name, '.')) return NULL;
+    int side = editor->filesystem.dfs_drive;
+    if (side < 0 || side >= editor->mounted_image.side_count) return NULL;
+    const ViewBBCDFSFile *match = NULL;
+    const ViewBBCDFSSide *disc_side = &editor->mounted_image.sides[side];
+    for (size_t i = 0; i < disc_side->file_count; ++i) {
+        const char *leaf = disc_side->files[i].name + 2;
+        const char *a = leaf, *b = name;
+        while (*a && *b && toupper((unsigned char)*a) == toupper((unsigned char)*b)) { ++a; ++b; }
+        if (*a == '\0' && *b == '\0') {
+            if (match) return NULL;
+            match = &disc_side->files[i];
+        }
+    }
+    return match;
 }
 
 static int parse_next_text_argument(const char **cursor, char *out, size_t out_size) {
@@ -434,9 +462,7 @@ static int read_active_file(ViewBBCEditor *editor, const char *name,
     *length_out = 0;
 
     if (editor->image_mounted) {
-        char qualified[64];
-        if (!dfs_qualify_name(editor, name, qualified, sizeof(qualified))) return 0;
-        const ViewBBCDFSFile *file = viewbbc_dfs_find_file(&editor->mounted_image, qualified);
+        const ViewBBCDFSFile *file = dfs_find_active_file(editor, name);
         if (!file) return 0;
         return viewbbc_dfs_extract_file(&editor->mounted_image, file, data_out, length_out);
     }
@@ -761,6 +787,9 @@ static void command_screen(ViewBBCEditor *editor, const ViewBBCParsedCommand *co
         return;
     }
 
+    size_t width = (size_t)editor->screen.cols;
+    if (width > VIEWBBC_OUTPUT_LINE_MAX) width = VIEWBBC_OUTPUT_LINE_MAX;
+    if (width == 0) return;
     size_t lines = viewbbc_document_line_count(&editor->document);
     for (size_t i = 0; i < lines; ++i) {
         const ViewBBCLine *line = &editor->document.lines[i];
@@ -771,7 +800,7 @@ static void command_screen(ViewBBCEditor *editor, const ViewBBCParsedCommand *co
         size_t pos = 0;
         while (pos < line->length) {
             size_t chunk = line->length - pos;
-            if (chunk > VIEWBBC_OUTPUT_LINE_MAX) chunk = VIEWBBC_OUTPUT_LINE_MAX;
+            if (chunk > width) chunk = width;
             char text[VIEWBBC_OUTPUT_LINE_MAX + 1];
             memcpy(text, line->data + pos, chunk);
             text[chunk] = '\0';
@@ -790,12 +819,19 @@ static void command_mode(ViewBBCEditor *editor, const ViewBBCParsedCommand *comm
         set_status(editor, "");
         return;
     }
-    if (strcmp(command->argument, "3") != 0) {
-        set_status(editor, "Only MODE 3 is supported at present");
+    char *end;
+    const long mode = strtol(command->argument, &end, 10);
+    if (!isdigit((unsigned char)command->argument[0]) || *end ||
+        mode < 0 || mode > 135 || !viewbbc_screen_mode_info((int)mode)) {
+        set_status(editor, "Invalid screen mode");
         return;
     }
-    editor->screen_mode = 3;
-    set_status(editor, "Screen mode 3");
+    if (!viewbbc_editor_set_grid(editor, (int)mode, editor->columns_override, editor->rows_override)) {
+        set_status(editor, "Mode change failed");
+        return;
+    }
+    (void)snprintf(editor->status_message, sizeof(editor->status_message),
+                   "Screen mode %d", editor->screen_mode);
 }
 
 
@@ -814,10 +850,11 @@ static void command_format(ViewBBCEditor *editor, const ViewBBCParsedCommand *co
         }
         has_range = 1;
     }
-    ViewBBCFormatResult result = viewbbc_format_global(&editor->document, &editor->markers,
+    const ViewBBCRuler ruler = viewbbc_editor_ruler(editor);
+    ViewBBCFormatResult result = viewbbc_format_global_with_ruler(&editor->document, &editor->markers,
                                                         has_range, first, second,
                                                         editor->justify_mode,
-                                                        &editor->cursor_line, &editor->cursor_column);
+                                                        &editor->cursor_line, &editor->cursor_column, &ruler);
     if (result == VIEWBBC_FORMAT_OK) {
         editor->file_modified = 1;
         set_status(editor, "Formatted");

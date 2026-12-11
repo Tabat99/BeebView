@@ -36,6 +36,7 @@ int viewbbc_fs_init(ViewBBCFilesystemState *state) {
     if (!state) return 0;
     *state = (ViewBBCFilesystemState){0};
     state->dfs_directory = '$';
+    state->dfs_drive = 0;
 
     char cwd[VIEWBBC_PATH_LIMIT];
 #ifdef _WIN32

@@ -11,6 +11,7 @@
 #endif
 
 #include "viewbbc/editor.h"
+#include "viewbbc/editor_commands.h"
 #include "viewbbc/editor_mouse.h"
 #include "viewbbc/config.h"
 #include "viewbbc/print.h"
@@ -504,6 +505,12 @@ int main(int argc, char *argv[]) {
 
     viewbbc_editor_set_line_numbers(&editor, config.line_numbers);
     viewbbc_editor_set_rowcols(&editor, config.rowcols);
+    editor.smoothing = config.smoothing;
+    if (!viewbbc_editor_set_grid(&editor, editor.screen_mode, config.columns_override, config.rows_override)) {
+        fprintf(stderr, "Failed to apply configured text grid.\n");
+        viewbbc_editor_destroy(&editor);
+        return 1;
+    }
     (void)snprintf(editor.config_path, sizeof(editor.config_path), "%s", config.path);
 
     if (!viewbbc_document_set_workspace_limit(&editor.document, config.buffer_size)) {
@@ -524,38 +531,21 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    {
-        int cols = 0, rows = 0;
-        viewbbc_sdl3_get_grid_size(&cols, &rows);
-        if ((cols != editor.screen.cols || rows != editor.screen.rows) &&
-            !viewbbc_editor_resize(&editor, cols, rows)) {
-            fprintf(stderr, "Failed to resize BeebView display.\n");
-            viewbbc_sdl3_shutdown();
-            viewbbc_editor_destroy(&editor);
-            return 1;
-        }
-    }
-
     while (editor.running) {
         ViewBBCKey key;
         uint32_t ch;
         int is_text;
         ViewBBCSDLMouseEvent mouse;
         ViewBBCSDLClipboardAction clipboard_action;
+        char *dropped_file;
 
-        viewbbc_sdl3_render(&editor.screen);
-        if (!viewbbc_sdl3_wait_input(&key, &ch, &is_text, &mouse, &clipboard_action)) break;
-
-        {
-            int cols = 0, rows = 0;
-            viewbbc_sdl3_get_grid_size(&cols, &rows);
-            if (cols != editor.screen.cols || rows != editor.screen.rows) {
-                if (!viewbbc_editor_resize(&editor, cols, rows)) {
-                    snprintf(editor.status_message, sizeof(editor.status_message),
-                             "Display resize failed");
-                    viewbbc_editor_render(&editor);
-                }
-            }
+        viewbbc_sdl3_render(&editor.screen, editor.screen_mode);
+        if (!viewbbc_sdl3_wait_input(&key, &ch, &is_text, &mouse, &clipboard_action, &dropped_file))
+            break;
+        if (dropped_file) {
+            viewbbc_editor_request_drop_file(&editor, dropped_file);
+            viewbbc_sdl3_free_text(dropped_file);
+            continue;
         }
 
         if (clipboard_action == VIEWBBC_SDL_CLIPBOARD_COPY) {
@@ -676,6 +666,25 @@ int main(int argc, char *argv[]) {
                 snprintf(editor.status_message, sizeof(editor.status_message), "Line numbers changed, but configuration could not be saved");
             viewbbc_editor_render(&editor);
         }
+        if (editor.grid_setting_changed) {
+            editor.grid_setting_changed = 0;
+            if (!viewbbc_config_save_grid(&config, editor.columns_override, editor.rows_override)) {
+                (void)viewbbc_console_add(&editor.console, "Grid setting unsaved");
+                viewbbc_editor_render(&editor);
+            }
+        }
+        if (editor.smoothing_changed) {
+            editor.smoothing_changed = 0;
+            const int previous = config.smoothing;
+            config.smoothing = editor.smoothing;
+            if (!viewbbc_config_save(&config)) {
+                config.smoothing = previous;
+                editor.smoothing = previous;
+                (void)viewbbc_console_add(&editor.console, "Could not save smoothing setting");
+                viewbbc_editor_render(&editor);
+            }
+            viewbbc_sdl3_apply_config(&config);
+        }
         if (editor.rowcols_changed) {
             editor.rowcols_changed = 0;
             config.rowcols = editor.rowcols_requested;
@@ -693,6 +702,10 @@ int main(int argc, char *argv[]) {
                 (void)viewbbc_document_set_workspace_limit(&editor.document, config.buffer_size);
                 viewbbc_editor_set_line_numbers(&editor, config.line_numbers);
                 viewbbc_editor_set_rowcols(&editor, config.rowcols);
+                editor.smoothing = config.smoothing;
+                if (!viewbbc_editor_set_grid(&editor, editor.screen_mode,
+                                             config.columns_override, config.rows_override))
+                    (void)viewbbc_console_add(&editor.console, "Grid resize failed");
                 snprintf(editor.status_message, sizeof(editor.status_message), "Configuration reset to defaults");
             } else {
                 snprintf(editor.status_message, sizeof(editor.status_message), "Could not reset configuration");

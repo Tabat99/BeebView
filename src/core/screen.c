@@ -1,7 +1,34 @@
 #include "viewbbc/screen.h"
 
+#include <ctype.h>
 #include <stdint.h>
 #include <stdlib.h>
+
+const ViewBBCScreenMode *viewbbc_screen_mode_info(int mode) {
+    static const ViewBBCScreenMode modes[] = {
+        {80, 32}, {40, 32}, {20, 32}, {80, 25},
+        {40, 32}, {20, 32}, {40, 25}, {VIEWBBC_DEFAULT_COLS, VIEWBBC_DEFAULT_ROWS}
+    };
+    if (mode >= 128 && mode <= 135) mode -= 128;
+    if (mode < 0 || mode > 7) return NULL;
+    return &modes[mode];
+}
+
+int viewbbc_screen_parse_override(const char *text, int minimum, int maximum, int *value) {
+    if (toupper((unsigned char)text[0]) == 'M' &&
+        toupper((unsigned char)text[1]) == 'O' &&
+        toupper((unsigned char)text[2]) == 'D' &&
+        toupper((unsigned char)text[3]) == 'E' && text[4] == '\0') {
+        *value = 0;
+        return 1;
+    }
+    if (!isdigit((unsigned char)text[0])) return 0;
+    char *end;
+    const long number = strtol(text, &end, 10);
+    if (*end || number < minimum || number > maximum) return 0;
+    *value = (int)number;
+    return 1;
+}
 
 static int checked_cell_count(int cols, int rows, size_t *count_out) {
     if (!count_out || cols <= 0 || rows <= 0) return 0;

@@ -5,7 +5,6 @@
 #include "viewbbc/config.h"
 
 int viewbbc_config_screen_run(SDL_Window *window, SDL_Renderer *renderer,
-                              ViewBBCConfig *config, float font_scale,
-                              int logical_width, int logical_height);
+                              SDL_Texture **font, ViewBBCConfig *config);
 
 #endif

@@ -8,26 +8,33 @@
 #include <stdio.h>
 #include <string.h>
 
+enum {
+    DISPLAY_WIDTH = 640,
+    DISPLAY_HEIGHT = 500,
+    TELETEXT_WIDTH = VIEWBBC_DEFAULT_COLS * VIEWBBC_BITMAP_FONT_WIDTH,
+    DIALOG_COLS = 80,
+    DIALOG_ROWS = 25,
+    DIALOG_WIDTH = DIALOG_COLS * VIEWBBC_BITMAP_FONT_WIDTH,
+    DIALOG_HEIGHT = DIALOG_ROWS * VIEWBBC_BITMAP_FONT_HEIGHT
+};
+
 static float g_font_scale = 1.0f;
 static float g_cell_w = (float)VIEWBBC_BITMAP_FONT_WIDTH;
-static float g_cell_h = (float)VIEWBBC_BITMAP_FONT_HEIGHT;
+static float g_cell_h = (float)DISPLAY_HEIGHT / VIEWBBC_DEFAULT_ROWS;
 static int g_grid_cols = VIEWBBC_DEFAULT_COLS;
 static int g_grid_rows = VIEWBBC_DEFAULT_ROWS;
-static int g_logical_w = VIEWBBC_DEFAULT_COLS * VIEWBBC_BITMAP_FONT_WIDTH;
-static int g_logical_h = VIEWBBC_DEFAULT_ROWS * VIEWBBC_BITMAP_FONT_HEIGHT;
-
-#define VIEWBBC_MAX_DYNAMIC_COLS 512
-#define VIEWBBC_MAX_DYNAMIC_ROWS 256
-#define VIEWBBC_CELL_W (g_cell_w)
-#define VIEWBBC_CELL_H (g_cell_h)
-#define VIEWBBC_LOGICAL_W (g_logical_w)
-#define VIEWBBC_LOGICAL_H (g_logical_h)
+static int g_screen_mode = VIEWBBC_DEFAULT_SCREEN_MODE;
+static int g_logical_width = TELETEXT_WIDTH;
+static int g_logical_height = DISPLAY_HEIGHT;
+static ViewBBCBitmapFont g_face = VIEWBBC_FONT_TELETEXT;
 
 static SDL_Window *g_window = NULL;
 static const ViewBBCConfig *g_config = NULL;
 static SDL_Renderer *g_renderer = NULL;
+static SDL_Texture *g_font = NULL;
 static Uint64 g_cursor_blink_epoch = 0;
 static int g_cursor_visible = 1;
+static bool g_drop_file_seen;
 static float g_display_content_scale = 1.0f;
 
 #define VIEWBBC_CURSOR_BLINK_MS 500u
@@ -48,52 +55,57 @@ static float display_content_scale(SDL_DisplayID display) {
     return scale;
 }
 
-static int scaled_window_dimension(int logical, float scale) {
-    const float scaled = (float)logical * scale;
+static int rounded_window_dimension(float scaled) {
     if (scaled >= 32767.0f) return 32767;
     if (scaled <= 1.0f) return 1;
     return (int)(scaled + 0.5f);
 }
 
-static int clamp_grid_dimension(int value, int minimum, int maximum) {
-    if (value < minimum) return minimum;
-    if (value > maximum) return maximum;
-    return value;
+static int scaled_window_dimension(int logical, float scale) {
+    return rounded_window_dimension((float)logical * scale);
 }
 
-static void apply_grid_presentation(void) {
-    g_logical_w = (int)((float)g_grid_cols * g_cell_w + 0.5f);
-    g_logical_h = (int)((float)g_grid_rows * g_cell_h + 0.5f);
-    if (g_renderer) {
-        SDL_SetRenderLogicalPresentation(g_renderer, VIEWBBC_LOGICAL_W, VIEWBBC_LOGICAL_H,
-                                         SDL_LOGICAL_PRESENTATION_LETTERBOX);
+static void resize_window_for_grid(int logical_width, int logical_height) {
+    if (!g_window || (SDL_GetWindowFlags(g_window) & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN)))
+        return;
+
+    int width, height;
+    if (!SDL_GetWindowSize(g_window, &width, &height) || width <= 0 || height <= 0) return;
+
+    /* Use the current letterboxed scale and keep the unused space on each axis. */
+    const float scale = SDL_min((float)width / g_logical_width, (float)height / g_logical_height);
+    int new_width = rounded_window_dimension(width + (logical_width - g_logical_width) * scale);
+    int new_height = rounded_window_dimension(height + (logical_height - g_logical_height) * scale);
+
+    SDL_Rect usable;
+    if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(g_window), &usable)) {
+        int top = 0, left = 0, bottom = 0, right = 0;
+        if (SDL_GetWindowBordersSize(g_window, &top, &left, &bottom, &right)) {
+            usable.w -= left + right;
+            usable.h -= top + bottom;
+        }
+        if (logical_width > g_logical_width && usable.w > 0)
+            new_width = SDL_clamp(new_width, width, SDL_max(width, usable.w));
+        if (logical_height > g_logical_height && usable.h > 0)
+            new_height = SDL_clamp(new_height, height, SDL_max(height, usable.h));
     }
+
+    if (new_width != width || new_height != height)
+        SDL_SetWindowSize(g_window, new_width, new_height);
 }
 
-static void update_grid_from_window(void) {
-    if (!g_window) return;
-    int width = 0, height = 0;
-    if (!SDL_GetWindowSize(g_window, &width, &height)) return;
-
-    float scale = g_display_content_scale > 0.0f ? g_display_content_scale : 1.0f;
-    float cell_width = g_cell_w * scale;
-    float cell_height = g_cell_h * scale;
-    if (cell_width <= 0.0f || cell_height <= 0.0f) return;
-
-    int cols = (int)((float)width / cell_width);
-    int rows = (int)((float)height / cell_height);
-    g_grid_cols = clamp_grid_dimension(cols, VIEWBBC_DEFAULT_COLS, VIEWBBC_MAX_DYNAMIC_COLS);
-    g_grid_rows = clamp_grid_dimension(rows, VIEWBBC_DEFAULT_ROWS, VIEWBBC_MAX_DYNAMIC_ROWS);
-    apply_grid_presentation();
+static void set_display_presentation(void) {
+    SDL_SetRenderLogicalPresentation(g_renderer, g_logical_width, g_logical_height,
+                                     SDL_LOGICAL_PRESENTATION_LETTERBOX);
 }
 
-static void set_minimum_window_size(void) {
-    if (!g_window) return;
-    int min_w = scaled_window_dimension((int)((float)VIEWBBC_DEFAULT_COLS * g_cell_w + 0.5f),
-                                        g_display_content_scale);
-    int min_h = scaled_window_dimension((int)((float)VIEWBBC_DEFAULT_ROWS * g_cell_h + 0.5f),
-                                        g_display_content_scale);
-    SDL_SetWindowMinimumSize(g_window, min_w, min_h);
+static bool set_dialog_presentation(void) {
+    return SDL_SetRenderLogicalPresentation(g_renderer, DIALOG_WIDTH, DIALOG_HEIGHT,
+                                            SDL_LOGICAL_PRESENTATION_LETTERBOX);
+}
+
+static int smoothing_enabled(void) {
+    return !g_config || g_config->smoothing;
 }
 
 static void rescale_window_for_display(void) {
@@ -123,8 +135,6 @@ static void rescale_window_for_display(void) {
     }
 
     g_display_content_scale = new_scale;
-    set_minimum_window_size();
-    update_grid_from_window();
 }
 
 static ViewBBCPhysicalKey physical_from_sdl(SDL_Keycode sym, SDL_Keymod mod) {
@@ -157,24 +167,27 @@ static ViewBBCPhysicalKey physical_from_sdl(SDL_Keycode sym, SDL_Keymod mod) {
 }
 void viewbbc_sdl3_apply_config(const ViewBBCConfig *config) {
     g_config = config;
-    if (!config) return;
-    g_font_scale = (float)config->font_size / (float)VIEWBBC_BITMAP_FONT_HEIGHT;
-    g_cell_w = (float)VIEWBBC_BITMAP_FONT_WIDTH * g_font_scale;
-    g_cell_h = (float)VIEWBBC_BITMAP_FONT_HEIGHT * g_font_scale;
-    if (g_window) {
-        set_minimum_window_size();
-        update_grid_from_window();
-    } else {
-        g_grid_cols = VIEWBBC_DEFAULT_COLS;
-        g_grid_rows = VIEWBBC_DEFAULT_ROWS;
-        apply_grid_presentation();
+    const float old_scale = g_font_scale;
+    g_font_scale = config ? (float)config->font_size / VIEWBBC_BITMAP_FONT_HEIGHT : 1.0f;
+    if (g_window && g_font_scale != old_scale) {
+        int width, height;
+        if (SDL_GetWindowSize(g_window, &width, &height)) {
+            const float ratio = g_font_scale / old_scale;
+            SDL_SetWindowSize(g_window, scaled_window_dimension(width, ratio),
+                              scaled_window_dimension(height, ratio));
+        }
     }
+    if (g_font && !viewbbc_bitmap_font_set_smoothing(g_font, smoothing_enabled()))
+        SDL_Log("Could not set font smoothing: %s", SDL_GetError());
 }
 
 int viewbbc_sdl3_run_config(ViewBBCConfig *config) {
-    int accepted = viewbbc_config_screen_run(g_window, g_renderer, config, g_font_scale, VIEWBBC_LOGICAL_W, VIEWBBC_LOGICAL_H);
+    if (!g_renderer || !set_dialog_presentation()) return 0;
+    const int accepted = viewbbc_config_screen_run(g_window, g_renderer, &g_font, config);
+    set_display_presentation();
     if (accepted) viewbbc_sdl3_apply_config(config);
-    g_cursor_visible = 1; g_cursor_blink_epoch = SDL_GetTicks();
+    g_cursor_visible = 1;
+    g_cursor_blink_epoch = SDL_GetTicks();
     return accepted;
 }
 
@@ -186,10 +199,8 @@ int viewbbc_sdl3_init(const ViewBBCConfig *config) {
 
     SDL_DisplayID primary = SDL_GetPrimaryDisplay();
     g_display_content_scale = display_content_scale(primary);
-    const int window_width = scaled_window_dimension(VIEWBBC_LOGICAL_W,
-                                                      g_display_content_scale);
-    const int window_height = scaled_window_dimension(VIEWBBC_LOGICAL_H,
-                                                       g_display_content_scale);
+    const int window_width = scaled_window_dimension(DISPLAY_WIDTH, g_display_content_scale * g_font_scale);
+    const int window_height = scaled_window_dimension(DISPLAY_HEIGHT, g_display_content_scale * g_font_scale);
 
     if (!SDL_CreateWindowAndRenderer(VIEWBBC_PRODUCT_NAME,
                                      window_width,
@@ -201,8 +212,17 @@ int viewbbc_sdl3_init(const ViewBBCConfig *config) {
         return 0;
     }
 
-    set_minimum_window_size();
-    update_grid_from_window();
+    g_font = viewbbc_bitmap_font_create(g_renderer, smoothing_enabled());
+    if (!g_font) {
+        SDL_Log("Could not create display font: %s", SDL_GetError());
+        viewbbc_sdl3_shutdown();
+        return 0;
+    }
+
+    SDL_SetWindowMinimumSize(g_window, DISPLAY_WIDTH / 3, DISPLAY_HEIGHT / 3);
+    set_display_presentation();
+    g_drop_file_seen = false;
+    SDL_SetEventEnabled(SDL_EVENT_DROP_FILE, true);
     SDL_StartTextInput(g_window);
     g_cursor_blink_epoch = SDL_GetTicks();
     g_cursor_visible = 1;
@@ -211,6 +231,8 @@ int viewbbc_sdl3_init(const ViewBBCConfig *config) {
 
 void viewbbc_sdl3_shutdown(void) {
     if (g_window) SDL_StopTextInput(g_window);
+    if (g_font) SDL_DestroyTexture(g_font);
+    g_font = NULL;
     if (g_renderer) SDL_DestroyRenderer(g_renderer);
     if (g_window) SDL_DestroyWindow(g_window);
     g_renderer = NULL;
@@ -222,56 +244,51 @@ void viewbbc_sdl3_shutdown(void) {
 static void draw_cell(int x, int y, ViewBBCCell cell, int cursor) {
     const int reverse = (cell.attr & VIEWBBC_ATTR_REVERSE) != 0;
     const Uint8 fg = reverse ? 0 : 255;
-    const Uint8 bg = reverse ? 255 : 0;
     SDL_FRect rect = {
-        (float)x * VIEWBBC_CELL_W,
-        (float)y * VIEWBBC_CELL_H,
-        VIEWBBC_CELL_W,
-        VIEWBBC_CELL_H
+        (float)x * g_cell_w,
+        (float)y * g_cell_h,
+        g_cell_w,
+        g_cell_h
     };
 
-    SDL_SetRenderDrawColor(g_renderer, bg, bg, bg, 255);
-    SDL_RenderFillRect(g_renderer, &rect);
-
-    if (cell.ch >= 32 && cell.ch <= 126) {
-        const uint16_t *glyph = viewbbc_bitmap_font_glyph(cell.ch);
-        SDL_FRect pixels[VIEWBBC_BITMAP_FONT_WIDTH * VIEWBBC_BITMAP_FONT_HEIGHT];
-        int pixel_count = 0;
-
-        for (int gy = 0; gy < VIEWBBC_BITMAP_FONT_HEIGHT; ++gy) {
-            uint16_t bits = glyph[gy];
-            for (int gx = 0; gx < VIEWBBC_BITMAP_FONT_WIDTH; ++gx) {
-                if ((bits & (uint16_t)(0x8000u >> gx)) == 0) continue;
-                pixels[pixel_count++] = (SDL_FRect){
-                    rect.x + (float)gx,
-                    rect.y + (float)gy,
-                    g_font_scale,
-                    g_font_scale
-                };
-            }
-        }
-
-        if (pixel_count > 0) {
-            SDL_SetRenderDrawColor(g_renderer, fg, fg, fg, 255);
-            SDL_RenderFillRects(g_renderer, pixels, pixel_count);
-        }
-    }
+    viewbbc_bitmap_font_draw(g_renderer, g_font, g_face, cell.ch, reverse, &rect);
 
     /* Authentic BBC VIEW cursor: a thick bar across the bottom of the cell. */
     if (cursor) {
+        const float cursor_height = g_cell_h / 10.0f;
         SDL_FRect cursor_rect = {
             rect.x,
-            rect.y + VIEWBBC_CELL_H - (2.0f * g_font_scale),
-            VIEWBBC_CELL_W,
-            2.0f * g_font_scale
+            rect.y + g_cell_h - cursor_height,
+            g_cell_w,
+            cursor_height
         };
         SDL_SetRenderDrawColor(g_renderer, fg, fg, fg, 255);
         SDL_RenderFillRect(g_renderer, &cursor_rect);
     }
 }
 
-void viewbbc_sdl3_render(const ViewBBCScreen *screen) {
-    if (!g_renderer || !screen) return;
+void viewbbc_sdl3_render(const ViewBBCScreen *screen, int mode) {
+    if (!g_renderer || !screen || screen->cols <= 0 || screen->rows <= 0) return;
+    const ViewBBCScreenMode *info = viewbbc_screen_mode_info(mode);
+    if (!info) return;
+    g_grid_cols = screen->cols;
+    g_grid_rows = screen->rows;
+    g_face = mode == 7 ? VIEWBBC_FONT_TELETEXT :
+             mode == 3 || mode == 6 ? VIEWBBC_FONT_BITMAP_SPACED : VIEWBBC_FONT_BITMAP;
+
+    /* Extend the logical canvas for overrides without stretching character cells. */
+    const int mode_width = g_face == VIEWBBC_FONT_TELETEXT ? TELETEXT_WIDTH : DISPLAY_WIDTH;
+    const int width = (mode_width * g_grid_cols + info->cols / 2) / info->cols;
+    const int height = (DISPLAY_HEIGHT * g_grid_rows + info->rows / 2) / info->rows;
+    if (width != g_logical_width || height != g_logical_height) {
+        if (mode == g_screen_mode) resize_window_for_grid(width, height);
+        g_logical_width = width;
+        g_logical_height = height;
+        set_display_presentation();
+    }
+    g_screen_mode = mode;
+    g_cell_w = (float)width / g_grid_cols;
+    g_cell_h = (float)height / g_grid_rows;
 
     Uint64 now = SDL_GetTicks();
     if (now - g_cursor_blink_epoch >= VIEWBBC_CURSOR_BLINK_MS) {
@@ -301,11 +318,11 @@ static int mouse_cell_from_window(float window_x, float window_y, int *cell_x, i
     if (!SDL_RenderCoordinatesFromWindow(g_renderer, window_x, window_y,
                                          &logical_x, &logical_y)) return 0;
     if (logical_x < 0.0f || logical_y < 0.0f ||
-        logical_x >= (float)(g_grid_cols * VIEWBBC_CELL_W) ||
-        logical_y >= (float)(g_grid_rows * VIEWBBC_CELL_H))
+        logical_x >= (float)(g_grid_cols * g_cell_w) ||
+        logical_y >= (float)(g_grid_rows * g_cell_h))
         return 0;
-    *cell_x = (int)(logical_x / VIEWBBC_CELL_W);
-    *cell_y = (int)(logical_y / VIEWBBC_CELL_H);
+    *cell_x = (int)(logical_x / g_cell_w);
+    *cell_y = (int)(logical_y / g_cell_h);
     return 1;
 }
 
@@ -315,11 +332,11 @@ static int mouse_cell_from_window_drag(float window_x, float window_y, int *cell
     if (!SDL_RenderCoordinatesFromWindow(g_renderer, window_x, window_y,
                                          &logical_x, &logical_y)) return 0;
     if (logical_x < 0.0f) *cell_x = -1;
-    else if (logical_x >= (float)(g_grid_cols * VIEWBBC_CELL_W)) *cell_x = g_grid_cols;
-    else *cell_x = (int)(logical_x / VIEWBBC_CELL_W);
+    else if (logical_x >= (float)(g_grid_cols * g_cell_w)) *cell_x = g_grid_cols;
+    else *cell_x = (int)(logical_x / g_cell_w);
     if (logical_y < 0.0f) *cell_y = -1;
-    else if (logical_y >= (float)(g_grid_rows * VIEWBBC_CELL_H)) *cell_y = g_grid_rows;
-    else *cell_y = (int)(logical_y / VIEWBBC_CELL_H);
+    else if (logical_y >= (float)(g_grid_rows * g_cell_h)) *cell_y = g_grid_rows;
+    else *cell_y = (int)(logical_y / g_cell_h);
     return 1;
 }
 
@@ -354,6 +371,10 @@ static ViewBBCSDLClipboardAction run_context_menu(int cell_x, int cell_y) {
     SDL_Event event;
     for (;;) {
         if (!SDL_WaitEvent(&event)) return VIEWBBC_SDL_CLIPBOARD_NONE;
+        if (event.type == SDL_EVENT_RENDER_DEVICE_RESET) {
+            viewbbc_bitmap_font_reset(g_renderer, &g_font, smoothing_enabled());
+            return VIEWBBC_SDL_CLIPBOARD_NONE;
+        }
         if (event.type == SDL_EVENT_QUIT) {
             SDL_PushEvent(&event);
             return VIEWBBC_SDL_CLIPBOARD_NONE;
@@ -379,20 +400,16 @@ static ViewBBCSDLClipboardAction run_context_menu(int cell_x, int cell_y) {
     }
 }
 
-void viewbbc_sdl3_get_grid_size(int *cols, int *rows) {
-    if (cols) *cols = g_grid_cols;
-    if (rows) *rows = g_grid_rows;
-}
-
 int viewbbc_sdl3_wait_input(ViewBBCKey *key, uint32_t *ch, int *is_text,
                             ViewBBCSDLMouseEvent *mouse,
-                            ViewBBCSDLClipboardAction *clipboard_action) {
+                            ViewBBCSDLClipboardAction *clipboard_action, char **dropped_file) {
     SDL_Event event;
     *key = VIEWBBC_KEY_NONE;
     *ch = 0;
     *is_text = 0;
     if (mouse) *mouse = (ViewBBCSDLMouseEvent){0};
     if (clipboard_action) *clipboard_action = VIEWBBC_SDL_CLIPBOARD_NONE;
+    *dropped_file = NULL;
 
     for (;;) {
         if (!SDL_WaitEventTimeout(&event, VIEWBBC_INPUT_POLL_MS)) {
@@ -401,10 +418,28 @@ int viewbbc_sdl3_wait_input(ViewBBCKey *key, uint32_t *ch, int *is_text,
             return 1;
         }
 
+        if (event.type == SDL_EVENT_DROP_BEGIN || event.type == SDL_EVENT_DROP_COMPLETE) {
+            g_drop_file_seen = false;
+            continue;
+        }
+        if (event.type == SDL_EVENT_DROP_FILE) {
+            if (!g_drop_file_seen && event.drop.data) {
+                g_drop_file_seen = true;
+                *dropped_file = SDL_strdup(event.drop.data);
+                if (*dropped_file) return 1;
+            }
+            continue;
+        }
+
         if (event.type == SDL_EVENT_QUIT) {
             g_cursor_visible = 1;
             g_cursor_blink_epoch = SDL_GetTicks();
             *key = VIEWBBC_KEY_QUIT;
+            return 1;
+        }
+
+        if (event.type == SDL_EVENT_RENDER_DEVICE_RESET) {
+            viewbbc_bitmap_font_reset(g_renderer, &g_font, smoothing_enabled());
             return 1;
         }
 
@@ -416,11 +451,8 @@ int viewbbc_sdl3_wait_input(ViewBBCKey *key, uint32_t *ch, int *is_text,
         }
 
         if (event.type == SDL_EVENT_WINDOW_RESIZED ||
-            event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
-            update_grid_from_window();
-            *key = VIEWBBC_KEY_NONE;
+            event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED)
             return 1;
-        }
 
         if (mouse && event.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
             event.button.button >= 1 && event.button.button <= 6 &&
@@ -529,13 +561,29 @@ int viewbbc_sdl3_wait_input(ViewBBCKey *key, uint32_t *ch, int *is_text,
 static void dialog_clear(void) {
     SDL_SetRenderDrawColor(g_renderer,0,0,0,255); SDL_RenderClear(g_renderer);
 }
-static void dialog_text(int x,int y,const char*s,int reverse) {
-    for(int i=0;s&&s[i]&&x+i<g_grid_cols;++i){ViewBBCCell cell={(uint8_t)s[i],reverse?VIEWBBC_ATTR_REVERSE:0};draw_cell(x+i,y,cell,0);}
+static void dialog_text(int x, int y, const char *text, int reverse) {
+    for (int i = 0; text[i] && x + i < DIALOG_COLS; ++i) {
+        const SDL_FRect cell = {
+            (float)(x + i) * VIEWBBC_BITMAP_FONT_WIDTH,
+            (float)y * VIEWBBC_BITMAP_FONT_HEIGHT,
+            VIEWBBC_BITMAP_FONT_WIDTH,
+            VIEWBBC_BITMAP_FONT_HEIGHT
+        };
+        viewbbc_bitmap_font_draw(g_renderer, g_font, VIEWBBC_FONT_TELETEXT,
+                                 (Uint8)text[i], reverse, &cell);
+    }
 }
+
+static bool wait_dialog_event(SDL_Event *event) {
+    if (!SDL_WaitEvent(event)) return false;
+    if (event->type == SDL_EVENT_RENDER_DEVICE_RESET)
+        viewbbc_bitmap_font_reset(g_renderer, &g_font, smoothing_enabled());
+    return true;
+}
+
 static int file_exists_path(const char *path) { FILE *f=fopen(path,"rb"); if(!f)return 0; fclose(f); return 1; }
 
-int viewbbc_sdl3_choose_print_file(char *target, size_t target_size) {
-    if (!target || target_size < 8u || !g_renderer) return 0;
+static int choose_print_file(char *target, size_t target_size) {
     static const char *names[] = { "Text (.txt)", "PDF (.pdf)", "OpenDocument (.odt)" };
     static const char *prefix[] = { "text:", "pdf:", "odt:" };
     static const char *ext[] = { ".txt", ".pdf", ".odt" };
@@ -549,7 +597,7 @@ int viewbbc_sdl3_choose_print_file(char *target, size_t target_size) {
         for (int i = 0; i < 3; ++i) dialog_text(2, 4 + i, names[i], i == selected);
         dialog_text(0, 9, "Up/Down select   Enter accepts   Esc cancels", 0);
         SDL_RenderPresent(g_renderer);
-        if (!SDL_WaitEvent(&e)) return 0;
+        if (!wait_dialog_event(&e)) return 0;
         if (e.type == SDL_EVENT_QUIT) { SDL_PushEvent(&e); return 0; }
         if (e.type != SDL_EVENT_KEY_DOWN) continue;
         if (e.key.key == SDLK_ESCAPE || e.key.key == SDLK_F12) return 0;
@@ -572,7 +620,7 @@ int viewbbc_sdl3_choose_print_file(char *target, size_t target_size) {
         dialog_text(0, 8, "Enter saves   Esc cancels", 0);
         SDL_RenderPresent(g_renderer);
 
-        if (!SDL_WaitEvent(&e)) return 0;
+        if (!wait_dialog_event(&e)) return 0;
         if (e.type == SDL_EVENT_QUIT) { SDL_PushEvent(&e); return 0; }
         if (e.type == SDL_EVENT_TEXT_INPUT) {
             size_t n = strlen(e.text.text);
@@ -599,7 +647,7 @@ int viewbbc_sdl3_choose_print_file(char *target, size_t target_size) {
                 dialog_text(0, 2, path, 0);
                 dialog_text(0, 4, "Overwrite?  Y/N", 0);
                 SDL_RenderPresent(g_renderer);
-                if (!SDL_WaitEvent(&e)) return 0;
+                if (!wait_dialog_event(&e)) return 0;
                 if (e.type == SDL_EVENT_QUIT) { SDL_PushEvent(&e); return 0; }
                 if (e.type != SDL_EVENT_KEY_DOWN) continue;
                 if (e.key.key == SDLK_Y) { yes = 1; break; }
@@ -611,4 +659,12 @@ int viewbbc_sdl3_choose_print_file(char *target, size_t target_size) {
         snprintf(target, target_size, "%s%s", prefix[selected], path);
         return 1;
     }
+}
+
+
+int viewbbc_sdl3_choose_print_file(char *target, size_t target_size) {
+    if (!target || target_size < 8u || !g_renderer || !set_dialog_presentation()) return 0;
+    const int chosen = choose_print_file(target, target_size);
+    set_display_presentation();
+    return chosen;
 }

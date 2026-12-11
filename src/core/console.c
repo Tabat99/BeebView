@@ -9,7 +9,7 @@ void viewbbc_console_clear(ViewBBCConsole *console) {
     *console = (ViewBBCConsole){0};
 }
 
-int viewbbc_console_add(ViewBBCConsole *console, const char *text) {
+int viewbbc_console_add_highlighted(ViewBBCConsole *console, const char *text, size_t prefix) {
     if (!console || !text) return 0;
 
     size_t slot;
@@ -25,7 +25,17 @@ int viewbbc_console_add(ViewBBCConsole *console, const char *text) {
     while (length < VIEWBBC_CONSOLE_LINE_MAX && text[length] != '\0') length++;
     memcpy(console->lines[slot], text, length);
     console->lines[slot][length] = '\0';
+    console->highlight_prefix[slot] = prefix < length ? prefix : length;
     return 1;
+}
+
+int viewbbc_console_add(ViewBBCConsole *console, const char *text) {
+    return viewbbc_console_add_highlighted(console, text, 0);
+}
+
+size_t viewbbc_console_highlight_prefix(const ViewBBCConsole *console, size_t index) {
+    if (!console || index >= console->count) return 0;
+    return console->highlight_prefix[(console->first + index) % VIEWBBC_CONSOLE_MAX_LINES];
 }
 
 int viewbbc_console_addf(ViewBBCConsole *console, const char *format, ...) {
